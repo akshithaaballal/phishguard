@@ -646,7 +646,7 @@
 <section class="hero">
   <div class="eyebrow">// AI-Powered Cybersecurity Tool</div>
   <h1>Detect <span class="danger-text">Phishing</span><br>Before It Strikes</h1>
-  <p class="subtitle">Real-time URL analysis using machine learning, feature extraction, and threat intelligence. Built for cybersecurity professionals and researchers.</p>
+  <p class="subtitle">Real-time URL analysis using an XGBoost classifier, SHAP feature attribution, and heuristic domain &amp; URL scoring.</p>
 </section>
 
 <div class="analyzer-card" id="analyzer">
@@ -726,14 +726,13 @@ function setExample(url) {
 // ─── Scan step animation ─────────────────────────────────────────────
 let scanInterval;
 const scanSteps = [
-  'Parsing URL structure...',
-  'Extracting URL features...',
-  'Running WHOIS lookup...',
-  'Checking DNS records...',
-  'Querying threat intelligence...',
-  'Running ML model inference...',
-  'Computing SHAP explanations...',
-  'Generating risk report...'
+  'Parsing URL and Public Suffix domain...',
+  'Extracting 19 lexical URL features...',
+  'Running async WHOIS & DNS lookups...',
+  'Checking brand impersonation & IDN punycode...',
+  'Running XGBoost model inference...',
+  'Computing SHAP feature contributions...',
+  'Combining ML and rule-based risk scores...'
 ];
 
 // ─── Main analyze function — calls real FastAPI backend ───────────────
@@ -848,9 +847,9 @@ function renderResults(result) {
         <div class="meter-fill" id="meterFill" style="width: 0%"></div>
       </div>
       <div class="meter-labels">
-        <span>Low Risk</span>
-        <span>Medium</span>
-        <span>High Risk</span>
+        <span>Low Risk (0-34)</span>
+        <span>Moderate (35-49)</span>
+        <span>Phishing Risk (50-100)</span>
       </div>
     </div>
 
@@ -926,8 +925,8 @@ function renderResults(result) {
   const categories = [
     { label: 'URL Structure',      score: Number(bd.url_score ?? 0),         max: 40 },
     { label: 'Domain Intel',       score: Number(bd.domain_score ?? 0),      max: 35 },
-    { label: 'Content Analysis',   score: Number(bd.content_score ?? 0),     max: 15 },
-    { label: 'Behavioral Signals', score: Number(bd.behavioral_score ?? 0),  max: 10 },
+    { label: 'Keyword & Entropy',  score: Number(bd.content_score ?? 0),     max: 15 },
+    { label: 'Network Signals',    score: Number(bd.behavioral_score ?? 0),  max: 10 },
   ];
 
   const br = document.getElementById('breakdownRows');

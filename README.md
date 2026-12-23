@@ -1,10 +1,10 @@
 # 🛡️ PhishGuard | AI-Powered Phishing Detection
 
-An AI-powered phishing URL detection system that combines machine learning, explainable predictions, and rule-based risk analysis to identify potentially malicious URLs.
+An explainable phishing URL detection system combining an **XGBoost** classifier (trained on 11,429 real labelled URLs), **SHAP** feature attribution, and a rule-based risk scorer exposed through a **FastAPI** backend and single-page frontend (`PHISHGAURD.html`).
 
 <p align="center">
-  <strong>48-Hour Online Hackathon</strong><br>
-  Sai Vidya Institute of Technology · Information Science & Engineering
+  <strong>48-Hour Online Hackathon Project — Hardened &amp; Production-Refined</strong><br>
+  Sai Vidya Institute of Technology · Information Science &amp; Engineering
 </p>
 
 <p align="center">
@@ -19,182 +19,74 @@ An AI-powered phishing URL detection system that combines machine learning, expl
   </a>
 </p>
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/FastAPI-Backend-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI">
-  <img src="https://img.shields.io/badge/XGBoost-Machine%20Learning-orange?style=flat-square" alt="XGBoost">
-  <img src="https://img.shields.io/badge/SHAP-Explainable%20AI-purple?style=flat-square" alt="SHAP">
-  <img src="https://img.shields.io/badge/Deployment-Vercel%20%7C%20Render-black?style=flat-square" alt="Deployment">
-</p>
-
----
-
-## 📌 Table of Contents
-
-- [Overview](#-overview)
-- [Problem Statement](#-problem-statement)
-- [Our Approach](#-our-approach)
-- [Key Features](#-key-features)
-- [System Workflow](#-system-workflow)
-- [Screenshots](#-screenshots)
-- [Machine Learning Model](#-machine-learning-model)
-- [Risk Scoring](#-risk-scoring)
-- [Technology Stack](#-technology-stack)
-- [Project Structure](#-project-structure)
-- [Getting Started](#-getting-started)
-- [API Reference](#-api-reference)
-- [Deployment](#-deployment)
-- [Limitations](#-limitations)
-- [Future Enhancements](#-future-enhancements)
-- [Team](#-team)
-- [References](#-references)
-
 ---
 
 ## 🎯 Overview
 
-PhishGuard is an AI-powered phishing detection system designed to analyze URLs and identify suspicious patterns that may indicate phishing attempts.
-
-Instead of relying exclusively on known malicious URL lists, the system evaluates URL characteristics using a machine learning model and a rule-based scoring engine. It also provides explanations to help users understand why a URL was flagged.
-
-**Project objective:** Detect potentially malicious URLs, communicate their risk clearly, and make phishing detection more transparent.
-
-## 🚨 Problem Statement
-
-Phishing attacks use deceptive URLs and fake websites to trick users into revealing credentials, financial information, and other sensitive data.
-
-Traditional blacklist-based approaches can struggle with newly created phishing URLs that have not yet been reported.
-
-PhishGuard explores a complementary approach: analyzing URL characteristics and suspicious patterns to identify potentially malicious links, including URLs that may not appear on existing blocklists.
-
-## 💡 Our Approach
-
-The system combines machine learning with interpretable risk analysis.
-
-### System workflow
-
-1. **URL input:** The user submits a URL through the web interface.
-2. **Feature extraction:** The backend extracts 22 structural and behavioral URL features without intentionally loading the target webpage during extraction.
-3. **ML classification:** An XGBoost model estimates whether the URL resembles phishing activity.
-4. **Rule-based analysis:** A heuristic scoring engine evaluates additional suspicious indicators.
-5. **Explainability:** SHAP-based explanations identify influential model features, where supported by the implementation.
-6. **Risk report:** The interface presents a verdict, confidence information, risk score, and relevant warning flags.
-
-### Why PhishGuard?
-
-- **Pattern-based detection:** Evaluates URL characteristics rather than depending solely on known malicious URL lists.
-- **Explainable results:** Helps users understand which signals contributed to a prediction.
-- **Combined analysis:** Brings machine learning and rule-based heuristics together.
-- **Web-based interface:** Makes URL analysis accessible through a browser.
-- **Deployable architecture:** Separates the frontend from the FastAPI backend.
-
-> Note: Machine learning predictions are not a guarantee that a URL is safe or malicious. Treat results as a risk assessment rather than definitive proof.
+PhishGuard evaluates URLs without fetching or rendering the target webpage. It extracts **19 static lexical features** for the XGBoost model and combines them with **2 live network signals** (async WHOIS domain age and DNS resolution) and rule-based heuristics (Public Suffix List domain parsing via `tldextract`, official brand allowlists, IDN punycode/homograph detection, and IP/leet-speak checks).
 
 ---
-
-## ✨ Key Features
-
-| Feature | Description |
-|---|---|
-| URL analysis | Accepts URLs for phishing risk assessment |
-| Feature extraction | Examines structural and selected behavioral indicators |
-| ML classification | Uses an XGBoost-based classification pipeline |
-| Risk scoring | Combines model output with heuristic signals |
-| Explainability | Uses SHAP-based feature attribution, where available |
-| Warning flags | Highlights suspicious URL characteristics |
-| REST API | Exposes URL analysis and health-check endpoints |
-| Web deployment | Frontend hosted on Vercel and backend on Render |
 
 ## 🔄 System Workflow
 
 ```mermaid
 flowchart TD
-    A[User submits URL] --> B[Frontend]
-    B --> C[FastAPI Backend]
-    C --> D[URL Feature Extraction]
-    D --> E[XGBoost Classifier]
-    D --> F[Rule-Based Risk Scorer]
-    E --> G[Prediction and Feature Explanations]
-    F --> H[Risk Indicators]
-    G --> I[Risk Report Generator]
-    H --> I
-    I --> J[Verdict and Risk Score]
-    J --> K[Frontend Results]
+    A[User submits URL in PHISHGAURD.html] --> B[POST /api/v1/analyze]
+    B --> C[URL Validation + Rate Limit]
+    C --> D[Lexical Feature Extraction via tldextract]
+    C --> E[Async WHOIS & DNS Lookups with Timeouts]
+    D --> F[XGBoost Classifier + SHAP]
+    D --> G[Rule-Based Scorer]
+    E --> G
+    F --> H[Unified Risk Score, Verdict & Confidence]
+    G --> H
+    H --> I[Safe DOM Rendering]
 ```
 
 ---
 
-## 📸 Screenshots
+## 🧠 Machine Learning Model & Evaluation
 
-Add the following screenshots to the `screenshots/` directory in this repository.
-
-### Homepage — URL Analyzer
-
-![PhishGuard homepage](screenshots/homepage.png)
-
-### Phishing Detection Result
-
-![PhishGuard phishing detection result](screenshots/phishing-result.png)
-
-### Safe URL Result
-
-![PhishGuard safe URL result](screenshots/safe-result.png)
-
----
-
-## 🧠 Machine Learning Model
-
-The project uses an XGBoost-based classifier alongside a rule-based scoring engine.
+The classifier is trained in `app/train_model.py` using the exact same `extract_features(..., include_network=False)` pipeline used at inference time.
 
 | Property | Details |
 |---|---|
-| Primary algorithm | XGBoost |
-| Fallback | GradientBoostingClassifier, if implemented and activated |
-| Training samples | 20,000, as reported for the project |
-| Extracted features | 22 URL features |
-| Explainability | SHAP |
-| Evaluation | AUC-ROC; report the verified test result |
+| Algorithm | XGBoost (`XGBClassifier`, 400 trees, max_depth=6, lr=0.05) |
+| Dataset | [Web Page Phishing Detection Dataset](https://data.mendeley.com/datasets/c2gw7fy2j4/3) (Hannousse & Yahiouche, 2021) — `data/phishing_urls.csv` |
+| Samples | 11,429 unique URLs (5,715 legitimate / 5,714 phishing across 6,634 registered domains) |
+| Split & Scaling | 80/20 `GroupShuffleSplit` by registered domain (`StandardScaler` fit on train split only) |
+| Model Features | 19 static lexical features (no WHOIS/DNS leakage, no duplicate columns) |
+| Explainability | Top-8 SHAP `TreeExplainer` feature attributions |
 
-### Model considerations
+### Held-out Real-URL Metrics (Domain-Grouped 2,120-URL Test Split)
 
-- Feature extraction focuses on URL characteristics and selected domain or network indicators.
-- The classifier estimates phishing likelihood from learned patterns.
-- SHAP explanations help identify features influencing individual predictions.
-- The reported dataset composition and performance must be validated against the actual training and evaluation pipeline.
+| Pipeline | Accuracy | Precision | Recall | F1 | AUC-ROC |
+|---|---:|---:|---:|---:|---:|
+| Baseline synthetic model (`main`) | 0.5663 | 0.5887 | 0.2415 | 0.3425 | 0.6750 (ML) |
+| Retrained XGBoost only | 0.8476 | 0.8188 | 0.8373 | 0.8279 | 0.9268 |
+| Combined XGBoost + Rule Scorer | 0.8613 | 0.8875 | 0.7823 | 0.8316 | 0.9283 |
+
+5-fold domain-grouped cross-validation (`StratifiedGroupKFold`): **AUC-ROC = 0.9239 ± 0.0210**.
 
 ---
 
 ## 📊 Risk Scoring
 
-The system groups suspicious indicators into four categories.
+The rule-based scorer (`app/scorer.py`) produces a 0–100 breakdown across four categories:
 
-| Category | Maximum score | Example signals |
+| Category | Max Score | Signals Checked |
 |---|---:|---|
-| URL Structure | 40 | URL length, hyphens, IP addresses, subdomains, encoding |
-| Domain Intelligence | 35 | TLD risk, brand impersonation, domain age, where available |
-| Content Analysis | 15 | Suspicious keywords and URL entropy |
-| Behavioral Signals | 10 | DNS resolution and port-related anomalies |
+| URL Structure | 40 | HTTPS absence, URL length, IPv4/IPv6 host, hyphens, `@`, `//` in path, `%xx` encoding, subdomains, non-standard ports |
+| Domain Intel | 35 | High-abuse TLD, brand impersonation vs official domains, IDN punycode/homographs, WHOIS domain age |
+| Keyword & Entropy | 15 | Credential-themed keywords (excluding a brand's own name on its official domain), canonical URL Shannon entropy |
+| Network Signals | 10 | Non-blocking DNS resolution status, HTTPS status flag |
 
-**Reported scoring formula:**
+### Score Combination
 
-`Final risk score = (ML probability × 60) + (rule score × 0.4)`
-
-Ensure the implementation normalizes both inputs to compatible scales and produces the intended final range before publishing this formula.
-
----
-
-## 🧰 Technology Stack
-
-| Layer | Technology |
-|---|---|
-| Frontend | HTML, CSS, JavaScript |
-| Backend | Python, FastAPI |
-| Machine Learning | XGBoost, scikit-learn |
-| Explainable AI | SHAP |
-| Domain Intelligence | python-whois, socket/DNS |
-| Frontend Hosting | Vercel |
-| Backend Hosting | Render |
-| Version Control | Git, GitHub |
+- When `rule_score >= 25`: `combined_prob = 0.65 * ml_prob + 0.35 * max(ml_prob, rule_score / 100)`
+- Otherwise: `combined_prob = 0.85 * ml_prob + 0.15 * (rule_score / 100)` (with a `-0.18` adjustment when live WHOIS + DNS confirm an HTTPS domain ≥ 365 days old with zero red flags and `rule_score <= 10`)
+- Deterministic safety-net floors apply for explicit high-risk indicators (brand impersonation, IP-literal host, `@` redirect trick, or `>= 3` red flags).
+- `risk_score = round(combined_prob * 100)`, `verdict = "PHISHING"` iff `risk_score >= 50`, and `confidence = combined_prob` (phishing) or `1 - combined_prob` (legitimate), guaranteeing verdict, confidence, and risk score never contradict each other.
 
 ---
 
@@ -202,81 +94,68 @@ Ensure the implementation normalizes both inputs to compatible scales and produc
 
 ```text
 phishguard/
-├── PHISHGAURD.html
-├── requirements.txt
+├── PHISHGAURD.html           # Single-page frontend (safe DOM construction, no innerHTML XSS)
 ├── Procfile
 ├── render.yaml
 ├── vercel.json
-├── README.md
+├── requirements.txt          # Pinned runtime dependencies
+├── requirements-dev.txt      # Pinned test/dev dependencies
+├── build.sh
+├── setup.sh
+├── data/
+│   └── phishing_urls.csv     # 11,430 labelled real phishing & legitimate URLs
 ├── app/
 │   ├── __init__.py
-│   ├── main.py
-│   ├── features.py
-│   ├── scorer.py
-│   └── train_model.py
-├── screenshots/
-│   ├── homepage.png
-│   ├── phishing-result.png
-│   └── safe-result.png
-└── phishguard/
-    ├── manifest.json
-    ├── background.js
-    ├── content.js
-    ├── popup.html
-    └── icons/
+│   ├── main.py               # FastAPI server, async endpoint, CORS, rate limit, URL validation
+│   ├── features.py           # tldextract domain parser, IDN/IP/brand/keyword extractors, async WHOIS/DNS
+│   ├── scorer.py             # 0–100 category risk breakdown & flags
+│   ├── train_model.py        # Domain-grouped XGBoost training & evaluation
+│   └── model/
+│       ├── phishguard_model.joblib
+│       ├── scaler.joblib
+│       └── meta.json
+├── tests/
+│   ├── test_features.py
+│   └── test_api.py
+└── screenshots/
+    ├── homepage.png
+    ├── phishing-result.png
+    └── safe-result.png
 ```
-
-*The tree reflects the supplied project layout. Verify file and directory names against your actual repository.*
 
 ---
 
 ## 🚀 Getting Started
 
-### Prerequisites
-
-- Python 3.10 or above
-- pip
-- Git
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/akshithaaballal/phishguard.git
-cd phishguard
-```
-
-### 2. Install dependencies
+### 1. Install dependencies
 
 ```bash
 pip install -r requirements.txt
+# Optional for tests:
+pip install -r requirements-dev.txt
 ```
 
-### 3. Train the model
+### 2. Train the model (optional — pre-trained artifacts are included)
 
 ```bash
 python -m app.train_model
 ```
 
-This runs the project's model-training pipeline. Dataset generation, training duration, and output location depend on the implementation.
-
-### 4. Start the backend
+### 3. Start the backend
 
 ```bash
 uvicorn app.main:app --reload --port 8000
 ```
 
+### 4. Run tests
+
+```bash
+pytest -v
+```
+
 ### 5. Open the frontend
 
-Open `PHISHGAURD.html` in your browser if it is designed to run directly from a local file.
-
-The frontend must be configured to use `http://localhost:8000` for local analysis. If browser restrictions or API configuration prevent requests from a local file, serve the frontend through a local HTTP server instead.
-
-### 6. Explore the API
-
-Once the backend is running, visit:
-
-- Swagger documentation: `http://localhost:8000/docs`
-- Health endpoint: `http://localhost:8000/api/v1/health`
+Serve `PHISHGAURD.html` locally (e.g., `python -m http.server 5500` and open `http://localhost:5500/PHISHGAURD.html`). When served from `localhost` or `127.0.0.1`, the frontend automatically points to `http://localhost:8000/api/v1`.
 
 ---
 
@@ -284,76 +163,55 @@ Once the backend is running, visit:
 
 ### `POST /api/v1/analyze`
 
-Submits a URL for phishing risk analysis.
+- Enforces a **2,048-character URL limit**, valid `http`/`https` URL structure, and an in-memory per-IP sliding-window rate limit (default 30 requests / 60s via `PHISHGUARD_RATE_LIMIT_MAX` and `PHISHGUARD_RATE_LIMIT_WINDOW`).
+- CORS is restricted to the deployed Vercel frontend and local development origins (overridable via `PHISHGUARD_ALLOWED_ORIGINS`).
 
-**Example request**
+**Request**
 
 ```json
 {
-  "url": "http://example.com"
+  "url": "https://example.com"
 }
 ```
 
-**Illustrative response schema**
+**Response**
 
 ```json
 {
-  "verdict": "PHISHING",
-  "confidence": 0.947,
-  "risk_score": 87,
+  "scan_id": "a1b2c3d4",
+  "url": "https://example.com",
+  "verdict": "LEGITIMATE",
+  "confidence": 0.9412,
+  "risk_score": 6,
   "engine": "xgboost",
+  "features": {},
+  "feature_details": {},
   "breakdown": {
-    "url_score": 22,
-    "domain_score": 27,
-    "content_score": 12,
-    "behavioral_score": 5
+    "url_score": 0,
+    "domain_score": 0,
+    "content_score": 0,
+    "behavioral_score": 0
   },
   "flags": [],
   "shap_values": {},
-  "extraction_time_ms": 184
+  "extraction_time_ms": 42,
+  "scanned_at": "2026-12-23T09:30:00+00:00"
 }
 ```
 
-The values above illustrate the response format, not a verified prediction for the example URL. Actual fields and value ranges depend on the backend implementation.
-
 ### `GET /api/v1/health`
 
-Checks backend availability and, if exposed by the application, model-loading status.
-
----
-
-## 🌐 Deployment
-
-| Service | URL |
-|---|---|
-| Live Frontend | [phishgaurd-pi.vercel.app](https://phishgaurd-pi.vercel.app) |
-| Backend | [phishguardd.onrender.com](https://phishguardd.onrender.com) |
-| API Health | [Health Check](https://phishguardd.onrender.com/api/v1/health) |
-| Swagger API Docs | [Interactive API Documentation](https://phishguardd.onrender.com/docs) |
-
-The backend uses Render hosting and may experience cold starts when inactive, depending on the current service plan.
+Returns service health, model-loaded status, and active engine name.
 
 ---
 
 ## ⚠️ Known Limitations
 
-- **Training data:** The reported dataset includes synthetic samples. Performance on real-world phishing campaigns may differ.
-- **Domain intelligence:** WHOIS information may be unavailable, incomplete, or privacy-protected.
-- **Detection limitations:** New attack patterns and carefully crafted URLs can evade classification.
-- **Hosting latency:** Backend response time can vary with hosting conditions.
-- **Scope:** The current system focuses on URLs; full email-body analysis is not included unless implemented separately.
-- **External signals:** DNS and domain-based checks may fail or return incomplete information.
-
----
-
-## 🔭 Future Enhancements
-
-- Integrate Google Safe Browsing and VirusTotal for additional threat intelligence.
-- Add email-body and suspicious-link analysis.
-- Evaluate the model on larger, real-world datasets.
-- Add user feedback and model monitoring.
-- Develop a browser extension for warning users about suspicious links.
-- Improve testing, calibration, and robustness against previously unseen phishing campaigns.
+- **Lexical scope:** PhishGuard analyzes the URL string, WHOIS domain age, and DNS resolution without fetching page HTML/DOM or external threat feeds (Google Safe Browsing / VirusTotal).
+- **WHOIS availability:** Many ccTLDs and privacy-protected registrars redact or rate-limit WHOIS creation dates (`domain_age_days = -1`).
+- **Compromised legitimate hosts:** Phishing pages hosted on legitimate platforms (e.g., `sites.google.com`, compromised blogs) look structurally benign at the URL level.
+- **Rate limiter scope:** The built-in rate limiter is in-memory per worker process; multi-worker deployments should place rate limiting in a shared store or reverse proxy.
+- **UI verification:** Browser-level rendering of `PHISHGAURD.html` was not executed in a live browser during automated backend tests.
 
 ---
 
@@ -367,23 +225,3 @@ Built during the 48-hour online hackathon at Sai Vidya Institute of Technology.
 | Akarsh Sujay Kumar | 1VA23IS004 |
 | Ananya R | 1VA23IS009 |
 | Devraj M P | 1VA23IS022 |
-
-**Institution:** Sai Vidya Institute of Technology  
-**Department:** Information Science & Engineering  
-**Semester:** 6th Semester
-
----
-
-## 📚 References
-
-1. Mohammad, R. M., et al. (2016). UCI Machine Learning Repository: Phishing Websites Dataset.
-2. Sahingoz, O. K., et al. (2019). Machine learning based phishing detection from URLs. *Expert Systems with Applications*.
-3. Anti-Phishing Working Group (APWG). eCrime Reports.
-4. Spamhaus. Domain reputation and threat intelligence resources.
-
----
-
-<p align="center">
-  <strong>PhishGuard</strong><br>
-  Building safer browsing through explainable phishing detection.
-</p>
