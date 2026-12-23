@@ -72,7 +72,19 @@ def shannon_entropy(s: str) -> float:
     return -sum(p * math.log2(p) for p in prob)
 
 
-def extract_features(url: str) -> tuple:
+def get_registered_domain(url: str) -> str:
+    """Return normalized registered domain for domain-grouped dataset splitting."""
+    url = str(url).strip()
+    if not url.startswith(("http://", "https://")):
+        url = "http://" + url
+    hostname = urllib.parse.urlparse(url).hostname or ""
+    _, domain, tld = _parse_domain_parts(hostname)
+    if domain and tld:
+        return f"{domain}.{tld}"
+    return hostname.lower()
+
+
+def extract_features(url: str, include_network: bool = True) -> tuple:
     url = url.strip()
     if not url.startswith(("http://", "https://")):
         url = "http://" + url
@@ -104,7 +116,6 @@ def extract_features(url: str) -> tuple:
     has_hex_encoding = bool(re.search(r"%[0-9a-fA-F]{2}", url))
     subdomain_parts = [s for s in subdomain.split(".") if s] if subdomain else []
     num_subdomains = len(subdomain_parts)
-    subdomain_count = num_subdomains
     domain_length = len(domain)
     url_entropy = round(shannon_entropy(url), 4)
     tld_is_high_risk = tld in HIGH_RISK_TLDS
@@ -132,34 +143,38 @@ def extract_features(url: str) -> tuple:
             brand_impersonation = True
             break
 
-    # WHOIS (optional)
+    # WHOIS & DNS (live runtime checks; skipped during offline batch feature extraction)
     domain_age_days = -1
     domain_created_str = "Unknown"
-    registered_domain = f"{domain}.{tld}" if domain and tld else hostname
-    try:
-        import whois
-        w = whois.whois(registered_domain)
-        creation_date = w.creation_date
-        if isinstance(creation_date, list):
-            creation_date = creation_date[0]
-        if creation_date:
-            if creation_date.tzinfo is None:
-                creation_date = creation_date.replace(tzinfo=timezone.utc)
-            domain_age_days = (datetime.now(timezone.utc) - creation_date).days
-            domain_created_str = creation_date.strftime("%Y-%m-%d")
-    except Exception:
-        pass
-
-    # DNS
     dns_resolves = False
-    try:
-        socket.setdefaulttimeout(3)
-        socket.gethostbyname(hostname)
-        dns_resolves = True
-    except Exception:
-        pass
+    registered_domain = f"{domain}.{tld}" if domain and tld else hostname
+    if include_network:
+        try:
+            import whois
+            w = whois.whois(registered_domain)
+            creation_date = w.creation_date
+            if isinstance(creation_date, list):
+                creation_date = creation_date[0]
+            if creation_date:
+                if creation_date.tzinfo is None:
+                    creation_date = creation_date.replace(tzinfo=timezone.utc)
+                domain_age_days = (datetime.now(timezone.utc) - creation_date).days
+                domain_created_str = creation_date.strftime("%Y-%m-%d")
+        except Exception:
+            pass
 
-    has_non_standard_port = bool(parsed.port and parsed.port not in (80, 443))
+        try:
+            socket.setdefaulttimeout(3)
+            socket.gethostbyname(hostname)
+            dns_resolves = True
+        except Exception:
+            pass
+
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    has_non_standard_port = bool(port and port not in (80, 443))
 
     features = {
         "url_length": url_length,
@@ -170,7 +185,6 @@ def extract_features(url: str) -> tuple:
         "num_slashes": num_slashes,
         "num_query_params": num_query_params,
         "num_subdomains": num_subdomains,
-        "subdomain_count": subdomain_count,
         "domain_length": domain_length,
         "url_entropy": url_entropy,
         "suspicious_keyword_count": suspicious_keyword_count,
@@ -199,6 +213,17 @@ def extract_features(url: str) -> tuple:
     return features, meta
 
 
+# Static lexical features used by the ML model (no live WHOIS/DNS leakage, no duplicate column)
+ML_FEATURE_COLUMNS = [
+    "url_length", "path_length", "num_dots", "num_hyphens",
+    "num_digits_in_domain", "num_slashes", "num_query_params",
+    "num_subdomains", "domain_length", "url_entropy",
+    "suspicious_keyword_count",
+    "has_https", "has_ip_address", "has_at_symbol",
+    "has_double_slash", "has_hex_encoding", "tld_is_high_risk",
+    "brand_impersonation", "has_non_standard_port",
+]
+
 FEATURE_COLUMNS = [
     "url_length", "path_length", "num_dots", "num_hyphens",
     "num_digits_in_domain", "num_slashes", "num_query_params",
@@ -207,5 +232,4 @@ FEATURE_COLUMNS = [
     "has_https", "has_ip_address", "has_at_symbol",
     "has_double_slash", "has_hex_encoding", "tld_is_high_risk",
     "brand_impersonation", "dns_resolves", "has_non_standard_port",
-    "subdomain_count",
 ]

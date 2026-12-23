@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
 
-from app.features import extract_features, FEATURE_COLUMNS
+from app.features import extract_features, ML_FEATURE_COLUMNS
 from app.scorer import compute_risk_breakdown
 
 # ─── Load model & scaler ──────────────────────────────────────────────────────
@@ -32,9 +32,10 @@ META_PATH = MODEL_DIR / "meta.json"
 _model = None
 _scaler = None
 _engine_name = "rule-based"
+_model_feature_columns = list(ML_FEATURE_COLUMNS)
 
 def _load_model():
-    global _model, _scaler, _engine_name
+    global _model, _scaler, _engine_name, _model_feature_columns
     if MODEL_PATH.exists() and SCALER_PATH.exists():
         try:
             import joblib
@@ -43,6 +44,7 @@ def _load_model():
             if META_PATH.exists():
                 meta = json.loads(META_PATH.read_text())
                 _engine_name = meta.get("engine", "ml-model")
+                _model_feature_columns = meta.get("feature_columns", list(ML_FEATURE_COLUMNS))
             else:
                 _engine_name = "ml-model"
             print(f"✅ Loaded ML model ({_engine_name})")
@@ -108,7 +110,7 @@ async def analyze_url(req: AnalyzeRequest) -> dict[str, Any]:
 
     if _model is not None and _scaler is not None:
         try:
-            feat_vec = np.array([[features[col] for col in FEATURE_COLUMNS]], dtype=float)
+            feat_vec = np.array([[features[col] for col in _model_feature_columns]], dtype=float)
             feat_scaled = _scaler.transform(feat_vec)
             ml_prob = float(_model.predict_proba(feat_scaled)[0, 1])
 
@@ -123,8 +125,8 @@ async def analyze_url(req: AnalyzeRequest) -> dict[str, Any]:
                 else:
                     sv = shap_raw[0]
                 shap_values = {
-                    FEATURE_COLUMNS[i]: round(float(sv[i]), 4)
-                    for i in range(len(FEATURE_COLUMNS))
+                    _model_feature_columns[i]: round(float(sv[i]), 4)
+                    for i in range(len(_model_feature_columns))
                 }
                 # Sort by absolute value, keep top 8
                 shap_values = dict(
