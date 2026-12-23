@@ -4,7 +4,7 @@
     "name": "Web Page Phishing Detection Dataset (Hannousse & Yahiouche, 2021)",
     "source": "data/phishing_urls.csv (mirrored from pirocheto/phishing-url)",
     "total_rows": 11429,
-    "unique_domains": 6349,
+    "unique_domains": 6634,
     "split_strategy": "GroupShuffleSplit by registered domain (80/20)"
   },
   "feature_columns": [
@@ -28,15 +28,15 @@
     "brand_impersonation",
     "has_non_standard_port"
   ],
-  "n_train": 9123,
-  "n_test": 2306,
-  "n_train_domains": 5079,
-  "n_test_domains": 1270,
-  "auc_roc": 0.9266,
-  "precision": 0.8222,
-  "recall": 0.8372,
-  "f1": 0.8296,
-  "accuracy": 0.8443,
+  "n_train": 9309,
+  "n_test": 2120,
+  "n_train_domains": 5307,
+  "n_test_domains": 1327,
+  "auc_roc": 0.9268,
+  "precision": 0.8188,
+  "recall": 0.8373,
+  "f1": 0.8279,
+  "accuracy": 0.8476,
   "confusion_matrix": {
     "labels": [
       "Legitimate (0)",
@@ -44,19 +44,19 @@
     ],
     "matrix": [
       [
-        1073,
-        189
+        1020,
+        172
       ],
       [
-        170,
-        874
+        151,
+        777
       ]
     ]
   },
-  "cv_auc_mean": 0.9241,
-  "cv_auc_std": 0.015,
+  "cv_auc_mean": 0.9239,
+  "cv_auc_std": 0.021,
   "max_single_feature_auc": {
     "feature": "url_entropy",
-    "auc": 0.6758
+    "auc": 0.6755
   }
 }

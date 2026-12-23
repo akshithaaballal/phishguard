@@ -51,7 +51,7 @@ def compute_risk_breakdown(features: dict, meta: dict) -> dict:
         })
 
     if f["has_ip_address"]:
-        url_score += 10
+        url_score += 25
         flags.append({
             "severity": "red",
             "title": "IP Address Used Instead of Domain",
@@ -71,7 +71,7 @@ def compute_risk_breakdown(features: dict, meta: dict) -> dict:
         url_score += 2
 
     if f["has_at_symbol"]:
-        url_score += 7
+        url_score += 15
         flags.append({
             "severity": "red",
             "title": "@ Symbol in URL",
@@ -123,7 +123,7 @@ def compute_risk_breakdown(features: dict, meta: dict) -> dict:
     domain_score = 0
 
     if f["tld_is_high_risk"]:
-        domain_score += 12
+        domain_score += 15
         flags.append({
             "severity": "red",
             "title": "High-Abuse TLD",
@@ -132,13 +132,31 @@ def compute_risk_breakdown(features: dict, meta: dict) -> dict:
         })
 
     if f["brand_impersonation"]:
-        domain_score += 15
+        domain_score += 25
         flags.append({
             "severity": "red",
             "title": "Brand Impersonation",
-            "description": "A well-known brand name appears in the URL but the domain does not match the official brand domain.",
+            "description": "A well-known brand name (or lookalike) appears in the hostname, but the registered domain is not official.",
             "feature": "brand_impersonation",
         })
+
+    if meta.get("has_punycode"):
+        if f["brand_impersonation"]:
+            domain_score += 10
+            flags.append({
+                "severity": "red",
+                "title": "IDN Homograph / Punycode Spoofing",
+                "description": f"Punycode domain decodes to '{meta.get('unicode_hostname', '')}', mimicking a known brand with non-ASCII characters.",
+                "feature": "brand_impersonation",
+            })
+        else:
+            domain_score += 6
+            flags.append({
+                "severity": "yellow",
+                "title": "Punycode (IDN) Domain",
+                "description": f"Internationalized domain name ({meta.get('unicode_hostname', '')}) uses punycode encoding.",
+                "feature": "has_punycode",
+            })
 
     age = f["domain_age_days"]
     if age == -1:

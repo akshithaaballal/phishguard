@@ -1,13 +1,20 @@
 """
 PhishGuard - URL Feature Extractor
-Uses only Python stdlib.
+Uses tldextract (offline Public Suffix List), stdlib ipaddress, and IDNA/confusable normalization.
 """
 
-import re
+import ipaddress
 import math
+import re
 import socket
+import unicodedata
 import urllib.parse
 from datetime import datetime, timezone
+
+import tldextract
+
+# Offline Public Suffix List extractor (no runtime HTTP fetches)
+_TLD_EXTRACTOR = tldextract.TLDExtract(suffix_list_urls=None)
 
 HIGH_RISK_TLDS = {
     "tk", "ml", "ga", "cf", "gq",
@@ -19,21 +26,50 @@ HIGH_RISK_TLDS = {
     "site", "website", "live", "shop",
 }
 
-SUSPICIOUS_KEYWORDS = [
+# Credential-themed terms (non-brand)
+GENERAL_SUSPICIOUS_KEYWORDS = [
     "login", "signin", "verify", "secure", "account", "update",
-    "confirm", "bank", "paypal", "apple", "amazon", "google",
-    "microsoft", "ebay", "netflix", "password", "credential",
-    "billing", "invoice", "suspended", "urgent", "alert",
-    "webscr", "validate", "auth", "recover",
+    "confirm", "bank", "password", "credential", "billing",
+    "invoice", "suspended", "urgent", "alert", "webscr",
+    "validate", "auth", "recover",
 ]
 
-BRAND_DOMAINS = {
-    "paypal": "paypal", "apple": "apple", "google": "google",
-    "microsoft": "microsoft", "amazon": "amazon", "ebay": "ebay",
-    "netflix": "netflix", "facebook": "facebook", "instagram": "instagram",
-    "twitter": "twitter", "chase": "chase", "wellsfargo": "wellsfargo",
-    "bankofamerica": "bankofamerica",
+# Official registered domains for each monitored brand
+BRAND_OFFICIAL_DOMAINS: dict[str, set[str]] = {
+    "paypal": {"paypal.com", "paypal.me"},
+    "apple": {"apple.com", "icloud.com"},
+    "google": {
+        "google.com", "google.co.in", "google.co.uk", "google.de",
+        "google.fr", "google.ca", "google.com.au", "google.co.jp",
+        "googleapis.com", "youtube.com", "youtu.be", "gmail.com",
+    },
+    "microsoft": {
+        "microsoft.com", "live.com", "outlook.com", "office.com",
+        "microsoftonline.com", "azure.com",
+    },
+    "amazon": {
+        "amazon.com", "amazon.co.uk", "amazon.in", "amazon.de",
+        "amazon.ca", "amazon.co.jp",
+    },
+    "ebay": {"ebay.com", "ebay.co.uk", "ebay.de"},
+    "netflix": {"netflix.com"},
+    "facebook": {"facebook.com", "fb.com", "messenger.com"},
+    "instagram": {"instagram.com"},
+    "twitter": {"twitter.com", "x.com"},
+    "chase": {"chase.com"},
+    "wellsfargo": {"wellsfargo.com"},
+    "bankofamerica": {"bankofamerica.com"},
 }
+
+# Longer distinctive brand names where embedded substrings inside a domain token
+# (e.g. "securepaypallogin") are still suspicious; short/ambiguous brand names
+# like "apple" ("pineapple"), "chase" ("purchase"), "ebay" require token boundaries.
+_EMBEDDED_SAFE_BRANDS = {
+    "paypal", "google", "microsoft", "amazon", "netflix",
+    "facebook", "instagram", "twitter", "wellsfargo", "bankofamerica",
+}
+
+SUSPICIOUS_KEYWORDS = GENERAL_SUSPICIOUS_KEYWORDS + list(BRAND_OFFICIAL_DOMAINS.keys())
 
 # Leet-speak normalization: g00gle -> google, paypa1 -> paypal
 LEET_MAP = str.maketrans({
@@ -41,28 +77,121 @@ LEET_MAP = str.maketrans({
     "5": "s", "6": "g", "7": "t", "8": "b",
 })
 
+# Common Unicode IDN homoglyph -> ASCII Latin mapping (Cyrillic, Greek, Latin lookalikes)
+CONFUSABLE_MAP = str.maketrans({
+    # Cyrillic lowercase
+    "\u0430": "a",  # а
+    "\u0435": "e",  # е
+    "\u0451": "e",  # ё
+    "\u0456": "i",  # і
+    "\u0457": "i",  # ї
+    "\u043e": "o",  # о
+    "\u0440": "p",  # р
+    "\u0441": "c",  # с
+    "\u0443": "y",  # у
+    "\u0445": "x",  # х
+    "\u0455": "s",  # ѕ
+    "\u0458": "j",  # ј
+    "\u04bb": "h",  # һ
+    "\u04cf": "l",  # ӏ
+    "\u0501": "d",  # ԁ
+    "\u051b": "q",  # ԛ
+    "\u051d": "w",  # ԝ
+    # Greek lowercase
+    "\u03b1": "a",  # α
+    "\u03b5": "e",  # ε
+    "\u03b9": "i",  # ι
+    "\u03ba": "k",  # κ
+    "\u03bd": "v",  # ν
+    "\u03bf": "o",  # ο
+    "\u03c1": "p",  # ρ
+    "\u03c5": "u",  # υ
+    "\u03c7": "x",  # χ
+    # Latin lookalikes
+    "\u0131": "i",  # ı (dotless i)
+    "\u0261": "g",  # ɡ
+    "\u2113": "l",  # ℓ
+})
+
+_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def normalize_url_scheme(url: str, default_scheme: str = "http") -> str:
+    """Ensure URL has a scheme without breaking uppercase schemes like HTTPS://."""
+    url = str(url).strip()
+    if not _SCHEME_RE.match(url):
+        return f"{default_scheme}://{url}"
+    return url
+
+
+def _normalize_confusables(s: str) -> str:
+    """Normalize NFKD accents and common Cyrillic/Greek homoglyphs to ASCII."""
+    nfkd = unicodedata.normalize("NFKD", s)
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return stripped.lower().translate(CONFUSABLE_MAP)
+
+
 def _normalize_leet(s: str) -> str:
-    return s.translate(LEET_MAP)
-
-MULTI_TLDS = {"co.uk", "co.nz", "co.jp", "com.au", "com.br", "org.uk", "net.au"}
+    return _normalize_confusables(s).translate(LEET_MAP)
 
 
-def _parse_domain_parts(hostname: str):
-    parts = hostname.lower().split(".")
-    if len(parts) == 1:
-        return "", hostname, ""
-    if len(parts) == 2:
-        return "", parts[0], parts[1]
-    possible_multi = f"{parts[-2]}.{parts[-1]}"
-    if possible_multi in MULTI_TLDS:
-        tld = possible_multi
-        domain = parts[-3] if len(parts) >= 3 else ""
-        subdomain = ".".join(parts[:-3]) if len(parts) > 3 else ""
-    else:
-        tld = parts[-1]
-        domain = parts[-2]
-        subdomain = ".".join(parts[:-2]) if len(parts) > 2 else ""
-    return subdomain, domain, tld
+def _is_ip_address(hostname: str) -> bool:
+    if not hostname:
+        return False
+    host = hostname.strip("[]")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _decode_idna(hostname: str) -> tuple[str, str, bool]:
+    """Return (ascii_punycode_host, unicode_decoded_host, has_punycode)."""
+    host = hostname.lower()
+    if not host:
+        return "", "", False
+
+    has_non_ascii = any(ord(c) > 127 for c in host)
+    ascii_host = host
+    if has_non_ascii:
+        try:
+            ascii_host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            ascii_host = host
+
+    has_punycode = has_non_ascii or any(lbl.startswith("xn--") for lbl in ascii_host.split("."))
+
+    unicode_host = host
+    if "xn--" in ascii_host:
+        try:
+            unicode_host = ascii_host.encode("ascii").decode("idna")
+        except UnicodeError:
+            unicode_host = host
+
+    return ascii_host, unicode_host, has_punycode
+
+
+def _parse_domain_parts(hostname: str) -> tuple[str, str, str, str, bool]:
+    """
+    Parse hostname into (subdomain, domain, tld, registered_domain, has_ip).
+    Uses tldextract (PSL-aware) so google.co.in -> domain='google', tld='co.in'.
+    """
+    host = (hostname or "").lower().strip("[]")
+    if not host:
+        return "", "", "", "", False
+
+    if _is_ip_address(host):
+        return "", host, "", host, True
+
+    ext = _TLD_EXTRACTOR(host)
+    subdomain = ext.subdomain.lower()
+    domain = ext.domain.lower()
+    tld = ext.suffix.lower()
+    registered_domain = ext.registered_domain.lower() if ext.registered_domain else (
+        f"{domain}.{tld}" if domain and tld else host
+    )
+    return subdomain, domain, tld, registered_domain, False
 
 
 def shannon_entropy(s: str) -> float:
@@ -73,99 +202,136 @@ def shannon_entropy(s: str) -> float:
 
 
 def get_registered_domain(url: str) -> str:
-    """Return normalized registered domain for domain-grouped dataset splitting."""
-    url = str(url).strip()
-    if not url.startswith(("http://", "https://")):
-        url = "http://" + url
-    hostname = urllib.parse.urlparse(url).hostname or ""
-    _, domain, tld = _parse_domain_parts(hostname)
-    if domain and tld:
-        return f"{domain}.{tld}"
-    return hostname.lower()
+    """Return normalized registered domain (e.g. 'google.co.in') for domain-grouped splitting."""
+    normalized = normalize_url_scheme(url, default_scheme="http")
+    hostname = urllib.parse.urlparse(normalized).hostname or ""
+    ascii_host, _, _ = _decode_idna(hostname)
+    _, _, _, registered_domain, _ = _parse_domain_parts(ascii_host)
+    return registered_domain or hostname.lower()
+
+
+def _brand_matches_host(brand: str, host_raw: str, host_confusable: str, host_leet: str, domain_confusable: str, domain_leet: str) -> bool:
+    """Return True if a brand name (or homoglyph/leet variant) appears in the hostname."""
+    token_re = re.compile(rf"(?<![a-z]){re.escape(brand)}(?![a-z])")
+    if token_re.search(host_raw) or token_re.search(host_confusable) or token_re.search(host_leet):
+        return True
+    if domain_confusable == brand or domain_leet == brand:
+        return True
+    if brand in _EMBEDDED_SAFE_BRANDS:
+        if brand in host_confusable or brand in host_leet:
+            return True
+    return False
 
 
 def extract_features(url: str, include_network: bool = True) -> tuple:
-    url = url.strip()
-    if not url.startswith(("http://", "https://")):
-        url = "http://" + url
+    url = normalize_url_scheme(url, default_scheme="http")
 
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
-    hostname = parsed.hostname or ""
+    raw_hostname = (parsed.hostname or "").lower()
     path = parsed.path or ""
     query = parsed.query or ""
 
-    subdomain, domain, tld = _parse_domain_parts(hostname)
-    url_lower = url.lower()
+    ascii_host, unicode_host, has_punycode = _decode_idna(raw_hostname)
+    subdomain, domain, tld, registered_domain, has_ip_address = _parse_domain_parts(ascii_host)
 
-    # Leet-normalized versions for typosquatting detection
-    domain_normalized = _normalize_leet(domain)
-    url_normalized = _normalize_leet(url_lower)
+    # Unicode/confusable/leet-normalized forms for brand & keyword inspection
+    _, domain_unicode, _, _, _ = _parse_domain_parts(unicode_host)
+    host_confusable = _normalize_confusables(unicode_host)
+    host_leet = _normalize_leet(unicode_host)
+    domain_confusable = _normalize_confusables(domain_unicode or domain)
+    domain_leet = _normalize_leet(domain_unicode or domain)
+
+    url_lower = url.lower()
+    path_lower = path.lower()
+    # Canonical URL (case-insensitive scheme & host) so HTTPS://EXAMPLE.COM matches https://example.com
+    canonical_url = f"{scheme}://{ascii_host}{path}" + (f"?{query}" if query else "")
+    url_no_scheme = url_lower.split("://", 1)[-1]
+    url_leet = _normalize_leet(url_no_scheme)
 
     has_https = scheme == "https"
     url_length = len(url)
     path_length = len(path)
     num_dots = url.count(".")
-    num_hyphens = domain.count("-") + subdomain.count("-")
+    num_hyphens = 0 if has_ip_address else (domain.count("-") + subdomain.count("-"))
     num_digits_in_domain = sum(c.isdigit() for c in domain)
     num_slashes = path.count("/")
     num_query_params = len(urllib.parse.parse_qs(query))
-    has_ip_address = bool(re.match(r"^\d{1,3}(\.\d{1,3}){3}$", hostname))
     has_at_symbol = "@" in url
     has_double_slash = "//" in path
     has_hex_encoding = bool(re.search(r"%[0-9a-fA-F]{2}", url))
-    subdomain_parts = [s for s in subdomain.split(".") if s] if subdomain else []
+    subdomain_parts = [s for s in subdomain.split(".") if s] if (subdomain and not has_ip_address) else []
     num_subdomains = len(subdomain_parts)
     domain_length = len(domain)
-    url_entropy = round(shannon_entropy(url), 4)
+    url_entropy = round(shannon_entropy(canonical_url), 4)
     tld_is_high_risk = tld in HIGH_RISK_TLDS
 
-    matched_keywords = [kw for kw in SUSPICIOUS_KEYWORDS if kw in url_lower]
-    # Also check normalized URL for leet-speak keywords
-    for kw in SUSPICIOUS_KEYWORDS:
-        if kw in url_normalized and kw not in matched_keywords:
+    # Suspicious keywords:
+    # - General keywords checked across URL
+    # - Brand keywords only matched as whole tokens AND never on that brand's official domain
+    matched_keywords: list[str] = []
+    for kw in GENERAL_SUSPICIOUS_KEYWORDS:
+        if kw in url_lower or kw in url_leet:
             matched_keywords.append(kw)
+
+    for brand, official_domains in BRAND_OFFICIAL_DOMAINS.items():
+        if registered_domain in official_domains:
+            continue
+        kw_re = re.compile(rf"(?<![a-z]){re.escape(brand)}(?![a-z])")
+        if (
+            kw_re.search(host_confusable)
+            or kw_re.search(host_leet)
+            or kw_re.search(path_lower)
+            or domain_confusable == brand
+            or domain_leet == brand
+        ):
+            matched_keywords.append(brand)
+
     suspicious_keyword_count = len(matched_keywords)
 
-    # Brand impersonation — check both real and leet-normalized domain
+    # Brand impersonation: brand (or homoglyph/leet variant) in hostname,
+    # while registered_domain is NOT an official domain for that brand.
     brand_impersonation = False
-    for brand, brand_domain in BRAND_DOMAINS.items():
-        # Check 1: brand word appears in URL but domain is not the brand
-        if brand in url_lower and domain != brand_domain:
-            brand_impersonation = True
-            break
-        # Check 2: domain is a leet-speak version of the brand (g00gle, paypa1)
-        if domain_normalized == brand_domain and domain != brand_domain:
-            brand_impersonation = True
-            break
-        # Check 3: brand appears in normalized URL
-        if brand in url_normalized and domain != brand_domain and domain_normalized != brand_domain:
-            brand_impersonation = True
-            break
+    impersonated_brand = None
+    if not has_ip_address:
+        for brand, official_domains in BRAND_OFFICIAL_DOMAINS.items():
+            if registered_domain in official_domains:
+                continue
+            if _brand_matches_host(
+                brand,
+                unicode_host,
+                host_confusable,
+                host_leet,
+                domain_confusable,
+                domain_leet,
+            ):
+                brand_impersonation = True
+                impersonated_brand = brand
+                break
 
     # WHOIS & DNS (live runtime checks; skipped during offline batch feature extraction)
     domain_age_days = -1
     domain_created_str = "Unknown"
     dns_resolves = False
-    registered_domain = f"{domain}.{tld}" if domain and tld else hostname
-    if include_network:
-        try:
-            import whois
-            w = whois.whois(registered_domain)
-            creation_date = w.creation_date
-            if isinstance(creation_date, list):
-                creation_date = creation_date[0]
-            if creation_date:
-                if creation_date.tzinfo is None:
-                    creation_date = creation_date.replace(tzinfo=timezone.utc)
-                domain_age_days = (datetime.now(timezone.utc) - creation_date).days
-                domain_created_str = creation_date.strftime("%Y-%m-%d")
-        except Exception:
-            pass
+    if include_network and ascii_host:
+        if not has_ip_address and registered_domain:
+            try:
+                import whois
+                w = whois.whois(registered_domain)
+                creation_date = w.creation_date
+                if isinstance(creation_date, list):
+                    creation_date = creation_date[0]
+                if creation_date:
+                    if creation_date.tzinfo is None:
+                        creation_date = creation_date.replace(tzinfo=timezone.utc)
+                    domain_age_days = (datetime.now(timezone.utc) - creation_date).days
+                    domain_created_str = creation_date.strftime("%Y-%m-%d")
+            except Exception:
+                pass
 
         try:
             socket.setdefaulttimeout(3)
-            socket.gethostbyname(hostname)
+            socket.gethostbyname(ascii_host)
             dns_resolves = True
         except Exception:
             pass
@@ -202,10 +368,14 @@ def extract_features(url: str, include_network: bool = True) -> tuple:
 
     meta = {
         "protocol": scheme,
-        "hostname": hostname,
+        "hostname": raw_hostname,
         "tld": tld,
         "domain": domain,
         "subdomain": subdomain,
+        "registered_domain": registered_domain,
+        "has_punycode": has_punycode,
+        "unicode_hostname": unicode_host,
+        "impersonated_brand": impersonated_brand,
         "suspicious_keywords": matched_keywords,
         "domain_created": domain_created_str,
     }

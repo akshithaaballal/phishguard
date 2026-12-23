@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
 
-from app.features import extract_features, ML_FEATURE_COLUMNS
+from app.features import extract_features, ML_FEATURE_COLUMNS, normalize_url_scheme
 from app.scorer import compute_risk_breakdown
 
 # ─── Load model & scaler ──────────────────────────────────────────────────────
@@ -31,11 +31,12 @@ META_PATH = MODEL_DIR / "meta.json"
 
 _model = None
 _scaler = None
+_explainer = None
 _engine_name = "rule-based"
 _model_feature_columns = list(ML_FEATURE_COLUMNS)
 
 def _load_model():
-    global _model, _scaler, _engine_name, _model_feature_columns
+    global _model, _scaler, _explainer, _engine_name, _model_feature_columns
     if MODEL_PATH.exists() and SCALER_PATH.exists():
         try:
             import joblib
@@ -47,6 +48,11 @@ def _load_model():
                 _model_feature_columns = meta.get("feature_columns", list(ML_FEATURE_COLUMNS))
             else:
                 _engine_name = "ml-model"
+            try:
+                import shap
+                _explainer = shap.TreeExplainer(_model)
+            except Exception:
+                _explainer = None
             print(f"✅ Loaded ML model ({_engine_name})")
         except Exception as e:
             print(f"⚠️  Could not load ML model: {e}. Falling back to rule-based scoring.")
@@ -90,9 +96,7 @@ class AnalyzeRequest(BaseModel):
 @app.post("/api/v1/analyze")
 async def analyze_url(req: AnalyzeRequest) -> dict[str, Any]:
     t0 = time.perf_counter()
-    url = req.url.strip()
-    if not url.startswith(("http://", "https://")):
-        url = "https://" + url
+    url = normalize_url_scheme(req.url, default_scheme="https")
 
     # 1. Feature extraction
     try:
@@ -114,54 +118,72 @@ async def analyze_url(req: AnalyzeRequest) -> dict[str, Any]:
             feat_scaled = _scaler.transform(feat_vec)
             ml_prob = float(_model.predict_proba(feat_scaled)[0, 1])
 
-            # SHAP explanations
-            try:
-                import shap
-                explainer = shap.TreeExplainer(_model)
-                shap_raw = explainer.shap_values(feat_scaled)
-                # For binary classifiers shap_values may be list[array] or array
-                if isinstance(shap_raw, list):
-                    sv = shap_raw[1][0]  # class 1 (phishing)
-                else:
-                    sv = shap_raw[0]
-                shap_values = {
-                    _model_feature_columns[i]: round(float(sv[i]), 4)
-                    for i in range(len(_model_feature_columns))
-                }
-                # Sort by absolute value, keep top 8
-                shap_values = dict(
-                    sorted(shap_values.items(), key=lambda kv: abs(kv[1]), reverse=True)[:8]
-                )
-            except Exception:
-                pass  # SHAP optional
+            # SHAP explanations (reuse cached explainer)
+            if _explainer is not None:
+                try:
+                    shap_raw = _explainer.shap_values(feat_scaled)
+                    # For binary classifiers shap_values may be list[array] or array
+                    if isinstance(shap_raw, list):
+                        sv = shap_raw[1][0]  # class 1 (phishing)
+                    else:
+                        sv = shap_raw[0]
+                    shap_values = {
+                        _model_feature_columns[i]: round(float(sv[i]), 4)
+                        for i in range(len(_model_feature_columns))
+                    }
+                    # Sort by absolute value, keep top 8
+                    shap_values = dict(
+                        sorted(shap_values.items(), key=lambda kv: abs(kv[1]), reverse=True)[:8]
+                    )
+                except Exception:
+                    pass  # SHAP optional
 
         except Exception as e:
             print(f"ML inference error: {e}")
 
-    # 4. Combine scores
+    # 4. Unified score combination so verdict, confidence, and risk_score never contradict
+    rule_prob = rule_score / 100.0
+    danger_flags = sum(
+        1 for f in breakdown_result["flags"] if f.get("severity") == "red"
+    )
     if ml_prob is not None:
-        risk_score = round(ml_prob * 60 + rule_score * 0.4)
-        confidence = ml_prob if ml_prob > 0.5 else (1 - ml_prob)
-        verdict = "PHISHING" if ml_prob >= 0.5 else "LEGITIMATE"
+        # Rule score is sparse (0..15 when no red flags fire); give it higher weight
+        # when rule signals are elevated, and apply a modest trust adjustment when
+        # live WHOIS+DNS confirm an established (>1yr) HTTPS domain with zero red flags.
+        if rule_score >= 25:
+            combined_prob = 0.65 * ml_prob + 0.35 * max(ml_prob, rule_prob)
+        else:
+            combined_prob = 0.85 * ml_prob + 0.15 * rule_prob
+            if (
+                danger_flags == 0
+                and features.get("has_https")
+                and features.get("dns_resolves")
+                and features.get("domain_age_days", -1) >= 365
+                and rule_score <= 10
+            ):
+                combined_prob = max(0.0, combined_prob - 0.18)
         engine = _engine_name
-
-       # ── Rule-based override (safety net) ──────────────────────────
-        danger_flags = sum(
-            1 for f in breakdown_result["flags"] if f.get("severity") == "red"
-        )
-        if danger_flags >= 3 and verdict == "LEGITIMATE":
-            verdict = "PHISHING"
-            confidence = max(confidence, 0.85)
-            risk_score = max(risk_score, 75)
-            engine = _engine_name + "+override"
     else:
-        # Pure rule-based
-        risk_score = rule_score
-        confidence = min(0.5 + rule_score / 200.0, 0.97)
-        verdict = "PHISHING" if rule_score >= 45 else "LEGITIMATE"
+        combined_prob = rule_prob
         engine = "rule-based"
 
-    risk_score = max(0, min(100, risk_score))
+    high_risk_trigger = (
+        bool(features.get("brand_impersonation"))
+        or bool(features.get("has_ip_address"))
+        or bool(features.get("has_at_symbol"))
+        or danger_flags >= 3
+    )
+    if high_risk_trigger:
+        floor_prob = 0.85 if (danger_flags >= 2 or (features.get("brand_impersonation") and features.get("tld_is_high_risk"))) else 0.78
+        if ml_prob is not None and combined_prob < floor_prob:
+            engine = f"{_engine_name}+override"
+        combined_prob = max(combined_prob, floor_prob)
+
+    combined_prob = max(0.0, min(1.0, combined_prob))
+    risk_score = round(combined_prob * 100)
+    verdict = "PHISHING" if risk_score >= 50 else "LEGITIMATE"
+    confidence = combined_prob if verdict == "PHISHING" else (1.0 - combined_prob)
+    confidence = max(0.5, min(1.0, confidence))
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000)
 
