@@ -3,7 +3,7 @@
 An explainable phishing URL detection system combining an **XGBoost** classifier (trained on 11,429 real labelled URLs), **SHAP** feature attribution, and a rule-based risk scorer exposed through a **FastAPI** backend and single-page frontend (`PHISHGAURD.html`).
 
 <p align="center">
-  <strong>48-Hour Online Hackathon Project — Hardened &amp; Production-Refined</strong><br>
+  <strong>48-Hour Online Hackathon Project — Hardened &amp; Re-engineered</strong><br>
   Sai Vidya Institute of Technology · Information Science &amp; Engineering
 </p>
 
@@ -21,72 +21,116 @@ An explainable phishing URL detection system combining an **XGBoost** classifier
 
 ---
 
-## 🎯 Overview
+## 🚨 The Problem
 
-PhishGuard evaluates URLs without fetching or rendering the target webpage. It extracts **19 static lexical features** for the XGBoost model and combines them with **2 live network signals** (async WHOIS domain age and DNS resolution) and rule-based heuristics (Public Suffix List domain parsing via `tldextract`, official brand allowlists, IDN punycode/homograph detection, and IP/leet-speak checks).
+The initial hackathon build suffered from severe false negatives — returning `LEGITIMATE` with **>99% confidence** on obvious phishing URLs whenever WHOIS/DNS reported an older resolving domain (`paypal.tk`, `paypa1.com`, `http://192.168.4.7/login`, `https://xn--pypal-4ve.com`). Root causes included:
+
+1. **Synthetic, trivially separable training data** (`AUC 1.0`) with training-vs-inference feature mismatches (`url_entropy`, `num_slashes`), a duplicated `subdomain_count` column, and scaling before train/test splitting.
+2. **Naive domain and brand parsing** (splitting `google.co.in` into `domain="co"`, flagging `pineapple.com` for containing `"apple"`, missing IDN punycode homoglyphs, and breaking on uppercase schemes like `HTTPS://`).
+3. **Disconnected ML and rule scoring** (`verdict` came purely from `ml_prob >= 0.5` while `risk_score` blended ML and rules, allowing contradictions).
+4. **Blocking I/O and security gaps** (synchronous WHOIS/DNS calls on the FastAPI event loop without timeouts, unescaped `innerHTML` in `PHISHGAURD.html`, wildcard CORS, and no URL length cap or rate limiting).
 
 ---
 
-## 🔄 System Workflow
+## 🏗️ Architecture
 
 ```mermaid
 flowchart TD
     A[User submits URL in PHISHGAURD.html] --> B[POST /api/v1/analyze]
-    B --> C[URL Validation + Rate Limit]
-    C --> D[Lexical Feature Extraction via tldextract]
-    C --> E[Async WHOIS & DNS Lookups with Timeouts]
-    D --> F[XGBoost Classifier + SHAP]
-    D --> G[Rule-Based Scorer]
+    B --> C[URL Length & Scheme Validation + Per-IP Rate Limit]
+    C --> D[Lexical Feature Extraction via tldextract + IDNA]
+    C --> E[Async WHOIS & DNS Lookups via run_in_executor + Timeouts]
+    D --> F[XGBoost Classifier + SHAP TreeExplainer]
+    D --> G[Rule-Based Scorer 0-100]
     E --> G
-    F --> H[Unified Risk Score, Verdict & Confidence]
+    F --> H[Unified Score Combination & Safety-Net Overrides]
     G --> H
-    H --> I[Safe DOM Rendering]
+    H --> I[Safe DOM Rendering without innerHTML Interpolation]
 ```
 
----
-
-## 🧠 Machine Learning Model & Evaluation
-
-The classifier is trained in `app/train_model.py` using the exact same `extract_features(..., include_network=False)` pipeline used at inference time.
-
-| Property | Details |
-|---|---|
-| Algorithm | XGBoost (`XGBClassifier`, 400 trees, max_depth=6, lr=0.05) |
-| Dataset | [Web Page Phishing Detection Dataset](https://data.mendeley.com/datasets/c2gw7fy2j4/3) (Hannousse & Yahiouche, 2021) — `data/phishing_urls.csv` |
-| Samples | 11,429 unique URLs (5,715 legitimate / 5,714 phishing across 6,634 registered domains) |
-| Split & Scaling | 80/20 `GroupShuffleSplit` by registered domain (`StandardScaler` fit on train split only) |
-| Model Features | 19 static lexical features (no WHOIS/DNS leakage, no duplicate columns) |
-| Explainability | Top-8 SHAP `TreeExplainer` feature attributions |
-
-### Held-out Real-URL Metrics (Domain-Grouped 2,120-URL Test Split)
-
-| Pipeline | Accuracy | Precision | Recall | F1 | AUC-ROC |
-|---|---:|---:|---:|---:|---:|
-| Baseline synthetic model (`main`) | 0.5663 | 0.5887 | 0.2415 | 0.3425 | 0.6750 (ML) |
-| Retrained XGBoost only | 0.8476 | 0.8188 | 0.8373 | 0.8279 | 0.9268 |
-| Combined XGBoost + Rule Scorer | 0.8613 | 0.8875 | 0.7823 | 0.8316 | 0.9283 |
-
-5-fold domain-grouped cross-validation (`StratifiedGroupKFold`): **AUC-ROC = 0.9239 ± 0.0210**.
+- **ML Pipeline (`app/train_model.py`):** Extracts **19 static lexical features** using the exact same `extract_features(..., include_network=False)` function used at runtime, splits 80/20 by registered domain (`GroupShuffleSplit`), and fits `StandardScaler` on training data only.
+- **Detection Logic (`app/features.py`, `app/scorer.py`):** Uses offline Public Suffix List `tldextract`, `BRAND_OFFICIAL_DOMAINS` allowlists with token-boundary checks, `ipaddress` validation, and Unicode NFKD/confusable/leet normalization.
+- **Backend & Frontend (`app/main.py`, `PHISHGAURD.html`):** Runs WHOIS/DNS concurrently off the event loop with timeouts, enforces a 2,048-character URL cap, per-IP sliding-window rate limiting, restricted CORS, and safe DOM rendering (`textContent` / `replaceChildren`).
 
 ---
 
-## 📊 Risk Scoring
+## 📊 Results (Same 2,120 Held-Out Real URLs)
 
-The rule-based scorer (`app/scorer.py`) produces a 0–100 breakdown across four categories:
+Evaluated on the exact same domain-grouped 20% held-out test split (**2,120 URLs across 1,327 unseen domains**: 1,192 legitimate, 928 phishing) from `data/phishing_urls.csv` (Web Page Phishing Detection Dataset, Hannousse & Yahiouche 2021):
+
+| Pipeline | Precision | Recall | False Positive Rate | Accuracy | F1 | AUC-ROC |
+|---|---:|---:|---:|---:|---:|---:|
+| **Before (`main`)** ML-only *(mocked WHOIS=2005, DNS=True)* | 0.4889 | 0.1659 | 0.1351 | 0.5590 | 0.2478 | 0.6616 |
+| **Before (`main`)** Combined *(mocked WHOIS=2005, DNS=True)* | 0.5613 | 0.2220 | 0.1351 | 0.5835 | 0.3181 | 0.7413 |
+| **After** XGBoost-only *(19 static lexical features)* | 0.8188 | 0.8373 | 0.1443 | 0.8476 | 0.8279 | 0.9268 |
+| **After** Combined *(offline WHOIS=-1, DNS=False)* | 0.8432 | 0.8168 | 0.1183 | 0.8533 | 0.8298 | 0.9277 |
+| **After** Combined *(mocked WHOIS=2005, DNS=True)* | **0.8875** | **0.7823** | **0.0772** | **0.8613** | **0.8316** | **0.9283** |
+
+- **5-fold `StratifiedGroupKFold` CV AUC-ROC:** `0.9239 ± 0.0210` (scaler fit strictly inside each fold).
+- **Trade-off on old domains:** Applying the trust adjustment when live WHOIS + DNS confirm an HTTPS domain ≥ 365 days old with zero red flags cuts the false positive rate nearly in half (`14.43%` → `7.72%`) and boosts precision (`81.88%` → `88.75%`), at the cost of lower recall (`83.73%` → `78.23%`) on phishing URLs hosted on older/compromised domains.
+
+### Targeted Regression Cases (WHOIS mocked to 2005, DNS mocked to resolve)
+
+| URL | Before (`main`) | After (`fix/phishguard`) |
+|---|---|---|
+| `https://paypal.tk` | LEGITIMATE (99.76% conf, risk 6) | **PHISHING** (85.0% conf, risk 85) |
+| `https://paypa1.com` | LEGITIMATE (99.38% conf, risk 8) | **PHISHING** (78.0% conf, risk 78) |
+| `http://192.168.4.7/login` | LEGITIMATE (99.76% conf, risk 10) | **PHISHING** (98.5% conf, risk 98) |
+| `https://xn--pypal-4ve.com` | LEGITIMATE (99.98% conf, risk 2) | **PHISHING** (98.8% conf, risk 99) |
+| `https://google.co.in` | LEGITIMATE (99.38% conf, `domain="co"`) | **LEGITIMATE** (97.5% conf, risk 2, `domain="google"`) |
+| `https://pineapple.com` | LEGITIMATE (99.38% conf, `brand_impersonation=1`) | **LEGITIMATE** (98.8% conf, risk 1, `brand_impersonation=0`) |
+| `https://accounts.google.com` | LEGITIMATE (99.76% conf) | **LEGITIMATE** (69.3% conf, risk 31) |
+
+---
+
+## 📊 Risk Scoring Breakdown
+
+The rule-based scorer (`app/scorer.py`) scores 0–100 across four categories:
 
 | Category | Max Score | Signals Checked |
 |---|---:|---|
-| URL Structure | 40 | HTTPS absence, URL length, IPv4/IPv6 host, hyphens, `@`, `//` in path, `%xx` encoding, subdomains, non-standard ports |
+| URL Structure | 40 | Missing HTTPS, length, IPv4/IPv6 host, hyphens, `@`, `//` in path, `%xx` encoding, subdomains, non-standard ports |
 | Domain Intel | 35 | High-abuse TLD, brand impersonation vs official domains, IDN punycode/homographs, WHOIS domain age |
-| Keyword & Entropy | 15 | Credential-themed keywords (excluding a brand's own name on its official domain), canonical URL Shannon entropy |
+| Keyword & Entropy | 15 | Credential-themed keywords (excluding a brand's own name on its official domain), canonical URL entropy |
 | Network Signals | 10 | Non-blocking DNS resolution status, HTTPS status flag |
 
-### Score Combination
+`risk_score = round(combined_prob * 100)`, `verdict = "PHISHING"` iff `risk_score >= 50`, and `confidence = combined_prob` (phishing) or `1 - combined_prob` (legitimate).
 
-- When `rule_score >= 25`: `combined_prob = 0.65 * ml_prob + 0.35 * max(ml_prob, rule_score / 100)`
-- Otherwise: `combined_prob = 0.85 * ml_prob + 0.15 * (rule_score / 100)` (with a `-0.18` adjustment when live WHOIS + DNS confirm an HTTPS domain ≥ 365 days old with zero red flags and `rule_score <= 10`)
-- Deterministic safety-net floors apply for explicit high-risk indicators (brand impersonation, IP-literal host, `@` redirect trick, or `>= 3` red flags).
-- `risk_score = round(combined_prob * 100)`, `verdict = "PHISHING"` iff `risk_score >= 50`, and `confidence = combined_prob` (phishing) or `1 - combined_prob` (legitimate), guaranteeing verdict, confidence, and risk score never contradict each other.
+---
+
+## 🚀 How to Reproduce
+
+### 1. Install pinned dependencies
+
+```bash
+pip install -r requirements.txt
+# Include test dependencies:
+pip install -r requirements-dev.txt
+```
+
+### 2. Retrain and print held-out metrics
+
+```bash
+python -m app.train_model
+```
+
+This reads `data/phishing_urls.csv`, runs the domain-grouped 80/20 split + 5-fold `StratifiedGroupKFold` CV, and writes `app/model/phishguard_model.joblib`, `app/model/scaler.joblib`, and `app/model/meta.json`.
+
+### 3. Run the test suite (also automated via GitHub Actions in `.github/workflows/ci.yml`)
+
+```bash
+pytest -v
+```
+
+### 4. Start the backend and open the frontend
+
+```bash
+uvicorn app.main:app --reload --port 8000
+# In another terminal, serve PHISHGAURD.html locally:
+python -m http.server 5500
+```
+
+Open `http://localhost:5500/PHISHGAURD.html` (when served from `localhost` or `127.0.0.1`, the UI automatically targets `http://localhost:8000/api/v1`).
 
 ---
 
@@ -94,124 +138,32 @@ The rule-based scorer (`app/scorer.py`) produces a 0–100 breakdown across four
 
 ```text
 phishguard/
-├── PHISHGAURD.html           # Single-page frontend (safe DOM construction, no innerHTML XSS)
-├── Procfile
-├── render.yaml
-├── vercel.json
+├── .github/workflows/ci.yml  # GitHub Actions CI running pytest
+├── PHISHGAURD.html           # Single-page frontend (safe DOM construction)
 ├── requirements.txt          # Pinned runtime dependencies
-├── requirements-dev.txt      # Pinned test/dev dependencies
-├── build.sh
-├── setup.sh
-├── data/
-│   └── phishing_urls.csv     # 11,430 labelled real phishing & legitimate URLs
+├── requirements-dev.txt      # Pinned test dependencies
+├── data/phishing_urls.csv    # 11,430 labelled real phishing & legitimate URLs
 ├── app/
-│   ├── __init__.py
-│   ├── main.py               # FastAPI server, async endpoint, CORS, rate limit, URL validation
-│   ├── features.py           # tldextract domain parser, IDN/IP/brand/keyword extractors, async WHOIS/DNS
+│   ├── main.py               # FastAPI app, async endpoint, rate limit, URL cap, CORS
+│   ├── features.py           # tldextract parser, IDN/IP/brand/keyword extractors, async WHOIS/DNS
 │   ├── scorer.py             # 0–100 category risk breakdown & flags
 │   ├── train_model.py        # Domain-grouped XGBoost training & evaluation
-│   └── model/
-│       ├── phishguard_model.joblib
-│       ├── scaler.joblib
-│       └── meta.json
+│   └── model/                # Saved model, scaler, and meta.json
 ├── tests/
 │   ├── test_features.py
 │   └── test_api.py
 └── screenshots/
-    ├── homepage.png
-    ├── phishing-result.png
-    └── safe-result.png
 ```
-
----
-
-## 🚀 Getting Started
-
-### 1. Install dependencies
-
-```bash
-pip install -r requirements.txt
-# Optional for tests:
-pip install -r requirements-dev.txt
-```
-
-### 2. Train the model (optional — pre-trained artifacts are included)
-
-```bash
-python -m app.train_model
-```
-
-### 3. Start the backend
-
-```bash
-uvicorn app.main:app --reload --port 8000
-```
-
-### 4. Run tests
-
-```bash
-pytest -v
-```
-
-### 5. Open the frontend
-
-Serve `PHISHGAURD.html` locally (e.g., `python -m http.server 5500` and open `http://localhost:5500/PHISHGAURD.html`). When served from `localhost` or `127.0.0.1`, the frontend automatically points to `http://localhost:8000/api/v1`.
-
----
-
-## 🔌 API Reference
-
-### `POST /api/v1/analyze`
-
-- Enforces a **2,048-character URL limit**, valid `http`/`https` URL structure, and an in-memory per-IP sliding-window rate limit (default 30 requests / 60s via `PHISHGUARD_RATE_LIMIT_MAX` and `PHISHGUARD_RATE_LIMIT_WINDOW`).
-- CORS is restricted to the deployed Vercel frontend and local development origins (overridable via `PHISHGUARD_ALLOWED_ORIGINS`).
-
-**Request**
-
-```json
-{
-  "url": "https://example.com"
-}
-```
-
-**Response**
-
-```json
-{
-  "scan_id": "a1b2c3d4",
-  "url": "https://example.com",
-  "verdict": "LEGITIMATE",
-  "confidence": 0.9412,
-  "risk_score": 6,
-  "engine": "xgboost",
-  "features": {},
-  "feature_details": {},
-  "breakdown": {
-    "url_score": 0,
-    "domain_score": 0,
-    "content_score": 0,
-    "behavioral_score": 0
-  },
-  "flags": [],
-  "shap_values": {},
-  "extraction_time_ms": 42,
-  "scanned_at": "2026-12-23T09:30:00+00:00"
-}
-```
-
-### `GET /api/v1/health`
-
-Returns service health, model-loaded status, and active engine name.
 
 ---
 
 ## ⚠️ Known Limitations
 
-- **Lexical scope:** PhishGuard analyzes the URL string, WHOIS domain age, and DNS resolution without fetching page HTML/DOM or external threat feeds (Google Safe Browsing / VirusTotal).
-- **WHOIS availability:** Many ccTLDs and privacy-protected registrars redact or rate-limit WHOIS creation dates (`domain_age_days = -1`).
-- **Compromised legitimate hosts:** Phishing pages hosted on legitimate platforms (e.g., `sites.google.com`, compromised blogs) look structurally benign at the URL level.
-- **Rate limiter scope:** The built-in rate limiter is in-memory per worker process; multi-worker deployments should place rate limiting in a shared store or reverse proxy.
-- **UI verification:** Browser-level rendering of `PHISHGAURD.html` was not executed in a live browser during automated backend tests.
+- **URL-only lexical + WHOIS/DNS scope:** PhishGuard does not fetch target page HTML/DOM or external threat feeds (Google Safe Browsing / VirusTotal), so phishing pages hosted on legitimate domains (e.g. `sites.google.com`, `drive.google.com`) or compromised blogs remain harder to detect (~78–84% recall on held-out URLs).
+- **Dataset age & domain coverage:** `data/phishing_urls.csv` is from 2021 (~11.4k URLs), and `BRAND_OFFICIAL_DOMAINS` covers 13 high-target brands; brand-new phishing campaigns targeting unlisted brands rely on generic lexical/WHOIS signals.
+- **WHOIS redaction & rate limits:** Many ccTLDs and privacy-protected registrars omit creation dates (`domain_age_days = -1`).
+- **In-memory rate limiter:** The built-in sliding-window rate limiter is per worker process; multi-worker production deployments should enforce rate limiting at a reverse proxy or shared store.
+- **UI verification:** Automated CI tests the FastAPI backend and feature extractor via `TestClient`; `PHISHGAURD.html` DOM escaping was verified by code inspection rather than a headless browser test.
 
 ---
 
