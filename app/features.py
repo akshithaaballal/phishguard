@@ -3,6 +3,7 @@ PhishGuard - URL Feature Extractor
 Uses tldextract (offline Public Suffix List), stdlib ipaddress, and IDNA/confusable normalization.
 """
 
+import asyncio
 import ipaddress
 import math
 import re
@@ -223,7 +224,68 @@ def _brand_matches_host(brand: str, host_raw: str, host_confusable: str, host_le
     return False
 
 
-def extract_features(url: str, include_network: bool = True) -> tuple:
+def _lookup_whois_sync(registered_domain: str) -> tuple[int, str]:
+    """Blocking WHOIS lookup helper intended to run inside a worker thread."""
+    try:
+        import whois
+        w = whois.whois(registered_domain)
+        creation_date = w.creation_date
+        if isinstance(creation_date, list):
+            creation_date = creation_date[0]
+        if creation_date:
+            if creation_date.tzinfo is None:
+                creation_date = creation_date.replace(tzinfo=timezone.utc)
+            days = (datetime.now(timezone.utc) - creation_date).days
+            return days, creation_date.strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return -1, "Unknown"
+
+
+def _lookup_dns_sync(hostname: str) -> bool:
+    """Blocking DNS lookup helper intended to run inside a worker thread."""
+    try:
+        prev_timeout = socket.getdefaulttimeout()
+        socket.setdefaulttimeout(3.0)
+        try:
+            socket.getaddrinfo(hostname, None)
+            return True
+        finally:
+            socket.setdefaulttimeout(prev_timeout)
+    except Exception:
+        return False
+
+
+async def lookup_whois_async(registered_domain: str, timeout: float = 4.0) -> tuple[int, str]:
+    """Run WHOIS lookup off the event loop with a hard asyncio timeout."""
+    if not registered_domain:
+        return -1, "Unknown"
+    try:
+        loop = asyncio.get_running_loop()
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, _lookup_whois_sync, registered_domain),
+            timeout=timeout,
+        )
+    except (asyncio.TimeoutError, Exception):
+        return -1, "Unknown"
+
+
+async def lookup_dns_async(hostname: str, timeout: float = 3.0) -> bool:
+    """Run DNS lookup off the event loop with a hard asyncio timeout."""
+    if not hostname:
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+        return await asyncio.wait_for(
+            loop.run_in_executor(None, _lookup_dns_sync, hostname),
+            timeout=timeout,
+        )
+    except (asyncio.TimeoutError, Exception):
+        return False
+
+
+def _extract_lexical_features(url: str) -> tuple[dict, dict, str, str, bool]:
+    """Extract all static lexical features synchronously (zero network I/O)."""
     url = normalize_url_scheme(url, default_scheme="http")
 
     parsed = urllib.parse.urlparse(url)
@@ -309,33 +371,6 @@ def extract_features(url: str, include_network: bool = True) -> tuple:
                 impersonated_brand = brand
                 break
 
-    # WHOIS & DNS (live runtime checks; skipped during offline batch feature extraction)
-    domain_age_days = -1
-    domain_created_str = "Unknown"
-    dns_resolves = False
-    if include_network and ascii_host:
-        if not has_ip_address and registered_domain:
-            try:
-                import whois
-                w = whois.whois(registered_domain)
-                creation_date = w.creation_date
-                if isinstance(creation_date, list):
-                    creation_date = creation_date[0]
-                if creation_date:
-                    if creation_date.tzinfo is None:
-                        creation_date = creation_date.replace(tzinfo=timezone.utc)
-                    domain_age_days = (datetime.now(timezone.utc) - creation_date).days
-                    domain_created_str = creation_date.strftime("%Y-%m-%d")
-            except Exception:
-                pass
-
-        try:
-            socket.setdefaulttimeout(3)
-            socket.gethostbyname(ascii_host)
-            dns_resolves = True
-        except Exception:
-            pass
-
     try:
         port = parsed.port
     except ValueError:
@@ -354,7 +389,7 @@ def extract_features(url: str, include_network: bool = True) -> tuple:
         "domain_length": domain_length,
         "url_entropy": url_entropy,
         "suspicious_keyword_count": suspicious_keyword_count,
-        "domain_age_days": domain_age_days,
+        "domain_age_days": -1,
         "has_https": int(has_https),
         "has_ip_address": int(has_ip_address),
         "has_at_symbol": int(has_at_symbol),
@@ -362,7 +397,7 @@ def extract_features(url: str, include_network: bool = True) -> tuple:
         "has_hex_encoding": int(has_hex_encoding),
         "tld_is_high_risk": int(tld_is_high_risk),
         "brand_impersonation": int(brand_impersonation),
-        "dns_resolves": int(dns_resolves),
+        "dns_resolves": 0,
         "has_non_standard_port": int(has_non_standard_port),
     }
 
@@ -377,9 +412,56 @@ def extract_features(url: str, include_network: bool = True) -> tuple:
         "unicode_hostname": unicode_host,
         "impersonated_brand": impersonated_brand,
         "suspicious_keywords": matched_keywords,
-        "domain_created": domain_created_str,
+        "domain_created": "Unknown",
     }
 
+    return features, meta, ascii_host, registered_domain, has_ip_address
+
+
+def extract_features(url: str, include_network: bool = True) -> tuple:
+    """Synchronous feature extraction (used by training pipeline and sync callers)."""
+    features, meta, ascii_host, registered_domain, has_ip_address = _extract_lexical_features(url)
+    if include_network and ascii_host:
+        if not has_ip_address and registered_domain:
+            age_days, created_str = _lookup_whois_sync(registered_domain)
+            features["domain_age_days"] = age_days
+            meta["domain_created"] = created_str
+        features["dns_resolves"] = int(_lookup_dns_sync(ascii_host))
+    return features, meta
+
+
+async def extract_features_async(
+    url: str,
+    include_network: bool = True,
+    whois_timeout: float = 4.0,
+    dns_timeout: float = 3.0,
+) -> tuple:
+    """Async feature extraction running WHOIS and DNS concurrently off the event loop."""
+    features, meta, ascii_host, registered_domain, has_ip_address = _extract_lexical_features(url)
+    if include_network and ascii_host:
+        loop = asyncio.get_running_loop()
+        whois_fut = (
+            loop.run_in_executor(None, _lookup_whois_sync, registered_domain)
+            if (not has_ip_address and registered_domain)
+            else None
+        )
+        dns_fut = loop.run_in_executor(None, _lookup_dns_sync, ascii_host)
+
+        async def _with_timeout(awaitable, timeout, default):
+            if awaitable is None:
+                return default
+            try:
+                return await asyncio.wait_for(awaitable, timeout=timeout)
+            except (asyncio.TimeoutError, Exception):
+                return default
+
+        (age_days, created_str), dns_ok = await asyncio.gather(
+            _with_timeout(whois_fut, whois_timeout, (-1, "Unknown")),
+            _with_timeout(dns_fut, dns_timeout, False),
+        )
+        features["domain_age_days"] = age_days
+        meta["domain_created"] = created_str
+        features["dns_resolves"] = int(dns_ok)
     return features, meta
 
 

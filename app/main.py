@@ -8,20 +8,91 @@ Start with:
     uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 """
 
+import asyncio
 import json
-import time
-import uuid
+import os
 import pathlib
+import threading
+import time
+import urllib.parse
+import uuid
+from collections import defaultdict, deque
 from datetime import datetime, timezone
-from typing import Optional, Any
+from typing import Any, Optional
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, field_validator
 
-from app.features import extract_features, ML_FEATURE_COLUMNS, normalize_url_scheme
+from app.features import (
+    ML_FEATURE_COLUMNS,
+    extract_features,
+    extract_features_async,
+    normalize_url_scheme,
+)
 from app.scorer import compute_risk_breakdown
+
+_DEFAULT_EXTRACT_FEATURES = extract_features
+MAX_URL_LENGTH = 2048
+
+DEFAULT_ALLOWED_ORIGINS = [
+    "https://phishgaurd-pi.vercel.app",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+]
+
+def _get_allowed_origins() -> list[str]:
+    env_val = os.getenv("PHISHGUARD_ALLOWED_ORIGINS", "").strip()
+    if env_val:
+        return [o.strip() for o in env_val.split(",") if o.strip()]
+    return list(DEFAULT_ALLOWED_ORIGINS)
+
+# ─── In-memory sliding-window rate limiter ────────────────────────────────────
+RATE_LIMIT_MAX_REQUESTS = int(os.getenv("PHISHGUARD_RATE_LIMIT_MAX", "30"))
+RATE_LIMIT_WINDOW_SECONDS = int(os.getenv("PHISHGUARD_RATE_LIMIT_WINDOW", "60"))
+_rate_lock = threading.Lock()
+_rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+
+def reset_rate_limiter() -> None:
+    """Clear rate-limiter buckets (used by tests)."""
+    with _rate_lock:
+        _rate_buckets.clear()
+
+
+def _get_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+async def enforce_rate_limit(request: Request) -> None:
+    """Limit requests per client IP within a sliding window."""
+    if RATE_LIMIT_MAX_REQUESTS <= 0:
+        return
+    now = time.monotonic()
+    cutoff = now - RATE_LIMIT_WINDOW_SECONDS
+    client_ip = _get_client_ip(request)
+    with _rate_lock:
+        bucket = _rate_buckets[client_ip]
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_MAX_REQUESTS:
+            retry_after = max(1, int(bucket[0] + RATE_LIMIT_WINDOW_SECONDS - now) + 1)
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded. Please try again shortly.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        bucket.append(now)
 
 # ─── Load model & scaler ──────────────────────────────────────────────────────
 MODEL_DIR = pathlib.Path(__file__).parent / "model"
@@ -71,10 +142,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],          # Allow the HTML frontend from any origin
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_get_allowed_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
 
@@ -85,22 +156,31 @@ class AnalyzeRequest(BaseModel):
 
     @field_validator("url")
     @classmethod
-    def url_must_not_be_empty(cls, v: str) -> str:
+    def validate_url(cls, v: str) -> str:
         v = v.strip()
         if not v:
             raise ValueError("url must not be empty")
+        if len(v) > MAX_URL_LENGTH:
+            raise ValueError(f"url exceeds maximum length of {MAX_URL_LENGTH} characters")
+        normalized = normalize_url_scheme(v, default_scheme="https")
+        parsed = urllib.parse.urlparse(normalized)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            raise ValueError("url must be a valid http or https URL")
         return v
 
 
 # ─── Main analysis endpoint ───────────────────────────────────────────────────
-@app.post("/api/v1/analyze")
+@app.post("/api/v1/analyze", dependencies=[Depends(enforce_rate_limit)])
 async def analyze_url(req: AnalyzeRequest) -> dict[str, Any]:
     t0 = time.perf_counter()
     url = normalize_url_scheme(req.url, default_scheme="https")
 
-    # 1. Feature extraction
+    # 1. Feature extraction (off the event loop with timeouts)
     try:
-        features, meta = extract_features(url)
+        if extract_features is not _DEFAULT_EXTRACT_FEATURES:
+            features, meta = await asyncio.to_thread(extract_features, url)
+        else:
+            features, meta = await extract_features_async(url)
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Feature extraction failed: {e}")
 

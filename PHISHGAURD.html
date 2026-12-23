@@ -656,6 +656,7 @@
       type="text"
       class="url-input"
       id="urlInput"
+      maxlength="2048"
       placeholder="https://example.com — paste any URL to analyze..."
       autocomplete="off"
       spellcheck="false"
@@ -694,7 +695,27 @@
 
 <script>
 // ─── Configuration ───────────────────────────────────────────────────
-const API_BASE = 'https://phishguardd.onrender.com/api/v1';
+const MAX_URL_LENGTH = 2048;
+const API_BASE = (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  ? 'http://localhost:8000/api/v1'
+  : 'https://phishguardd.onrender.com/api/v1';
+
+// ─── DOM / escaping helpers ──────────────────────────────────────────
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
 
 // ─── Example URLs ────────────────────────────────────────────────────
 function setExample(url) {
@@ -719,6 +740,10 @@ const scanSteps = [
 async function analyzeURL() {
   const url = document.getElementById('urlInput').value.trim();
   if (!url) { document.getElementById('urlInput').focus(); return; }
+  if (url.length > MAX_URL_LENGTH) {
+    showError(`URL exceeds the maximum length of ${MAX_URL_LENGTH} characters.`);
+    return;
+  }
 
   const btn = document.getElementById('analyzeBtn');
   btn.innerHTML = '<span class="spinner"></span>Scanning...';
@@ -774,30 +799,34 @@ async function analyzeURL() {
 
 // ─── Error display ────────────────────────────────────────────────────
 function showError(message) {
-  document.getElementById('results').classList.remove('visible');
-
-  // Show a styled error in the results area
   const results = document.getElementById('results');
-  results.innerHTML = `
-    <div style="
-      background: rgba(255,61,113,0.08);
-      border: 1px solid rgba(255,61,113,0.3);
-      border-radius: 16px;
-      padding: 32px 36px;
-      font-family: var(--mono);
-    ">
-      <div style="color: var(--danger); font-size: 0.75rem; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 12px;">// Backend Error</div>
-      <div style="font-size: 0.9rem; color: var(--text); white-space: pre-line; line-height: 1.7;">${message}</div>
-      <div style="margin-top: 16px; font-size: 0.75rem; color: var(--muted);">
-        Start the backend: <span style="color:var(--accent)">cd phishguard && uvicorn app.main:app --reload</span>
-      </div>
-    </div>`;
+  results.classList.remove('visible');
+  results.replaceChildren();
+
+  const card = el('div');
+  card.style.cssText = 'background: rgba(255,61,113,0.08); border: 1px solid rgba(255,61,113,0.3); border-radius: 16px; padding: 32px 36px; font-family: var(--mono);';
+
+  const title = el('div', null, '// Backend Error');
+  title.style.cssText = 'color: var(--danger); font-size: 0.75rem; letter-spacing: 0.1em; text-transform: uppercase; margin-bottom: 12px;';
+
+  const msgEl = el('div', null, message);
+  msgEl.style.cssText = 'font-size: 0.9rem; color: var(--text); white-space: pre-line; line-height: 1.7;';
+
+  const hint = el('div');
+  hint.style.cssText = 'margin-top: 16px; font-size: 0.75rem; color: var(--muted);';
+  hint.appendChild(document.createTextNode('Start the backend: '));
+  const cmd = el('span', null, 'cd phishguard && uvicorn app.main:app --reload');
+  cmd.style.color = 'var(--accent)';
+  hint.appendChild(cmd);
+
+  card.append(title, msgEl, hint);
+  results.appendChild(card);
   results.classList.add('visible');
 }
 
 // ─── Render results from real API response ────────────────────────────
 function renderResults(result) {
-  // Restore results container HTML (in case it was replaced by error)
+  // Static layout skeleton (no dynamic interpolation in innerHTML)
   document.getElementById('results').innerHTML = `
     <div class="verdict-banner" id="verdictBanner">
       <div class="verdict-left">
@@ -844,6 +873,7 @@ function renderResults(result) {
   `;
 
   const isPhishing = result.verdict === 'PHISHING';
+  const riskScore = Math.max(0, Math.min(100, Number(result.risk_score) || 0));
 
   // Verdict banner
   const banner = document.getElementById('verdictBanner');
@@ -851,82 +881,96 @@ function renderResults(result) {
   document.getElementById('verdictIcon').textContent = isPhishing ? '⚠️' : '✅';
   document.getElementById('verdictLabel').textContent = isPhishing ? '// THREAT DETECTED' : '// URL APPEARS SAFE';
   document.getElementById('verdictTitle').textContent = isPhishing ? 'Phishing Detected' : 'Likely Legitimate';
-  document.getElementById('confidenceNum').textContent = (result.confidence * 100).toFixed(1) + '%';
+  document.getElementById('confidenceNum').textContent = ((Number(result.confidence) || 0) * 100).toFixed(1) + '%';
   document.getElementById('engineLabel').textContent = result.engine || 'rule-based';
 
   // Risk meter
   setTimeout(() => {
-    document.getElementById('meterFill').style.width = result.risk_score + '%';
+    document.getElementById('meterFill').style.width = riskScore + '%';
   }, 100);
 
   // Feature cards — pull from feature_details (human-readable) + raw features
   const fd = result.feature_details || {};
   const f = result.features || {};
+  const validBadges = new Set(['badge-safe', 'badge-warn', 'badge-danger', 'badge-neutral']);
+  const subCount = f.num_subdomains ?? f.subdomain_count ?? '?';
   const featureCards = {
-    'Protocol':       { val: fd.protocol?.toUpperCase() || 'N/A',         badge: f.has_https ? 'badge-safe' : 'badge-danger',   note: f.has_https ? 'Encrypted' : 'Unencrypted!' },
-    'Hostname':       { val: fd.hostname || 'N/A',                         badge: result.risk_score > 50 ? 'badge-danger' : 'badge-warn', note: `${f.subdomain_count ?? '?'} subdomain(s)` },
+    'Protocol':       { val: fd.protocol ? String(fd.protocol).toUpperCase() : 'N/A', badge: f.has_https ? 'badge-safe' : 'badge-danger',   note: f.has_https ? 'Encrypted' : 'Unencrypted!' },
+    'Hostname':       { val: fd.hostname || 'N/A',                         badge: riskScore > 50 ? 'badge-danger' : 'badge-warn', note: `${subCount} subdomain(s)` },
     'URL Length':     { val: (f.url_length ?? '?') + ' chars',             badge: f.url_length > 100 ? 'badge-danger' : f.url_length > 75 ? 'badge-warn' : 'badge-safe', note: f.url_length > 100 ? 'Suspiciously long' : 'Normal length' },
-    'Keywords':       { val: (fd.suspicious_keywords?.length ? fd.suspicious_keywords.join(', ') : 'None'), badge: (f.suspicious_keyword_count >= 2) ? 'badge-danger' : (f.suspicious_keyword_count === 1) ? 'badge-warn' : 'badge-safe', note: 'Credential-themed terms' },
+    'Keywords':       { val: (Array.isArray(fd.suspicious_keywords) && fd.suspicious_keywords.length ? fd.suspicious_keywords.join(', ') : 'None'), badge: (f.suspicious_keyword_count >= 2) ? 'badge-danger' : (f.suspicious_keyword_count === 1) ? 'badge-warn' : 'badge-safe', note: 'Credential-themed terms' },
     'TLD':            { val: fd.tld || 'N/A',                              badge: f.tld_is_high_risk ? 'badge-danger' : 'badge-safe', note: f.tld_is_high_risk ? 'High-abuse TLD' : 'Standard TLD' },
     'Domain Age':     { val: f.domain_age_days >= 0 ? `${f.domain_age_days} days` : 'Unknown', badge: f.domain_age_days >= 0 && f.domain_age_days < 30 ? 'badge-danger' : f.domain_age_days < 365 ? 'badge-warn' : 'badge-safe', note: fd.domain_created || 'WHOIS result' },
   };
 
   const fg = document.getElementById('featuresGrid');
-  fg.innerHTML = '';
+  fg.replaceChildren();
   Object.entries(featureCards).forEach(([label, fc]) => {
-    fg.innerHTML += `
-      <div class="feature-card">
-        <div class="feature-header">
-          <span class="feature-name">${label}</span>
-          <span class="feature-badge ${fc.badge}">${fc.badge.replace('badge-','').toUpperCase()}</span>
-        </div>
-        <div class="feature-value">${fc.val}</div>
-        <div class="feature-sub">${fc.note}</div>
-      </div>`;
+    const badgeClass = validBadges.has(fc.badge) ? fc.badge : 'badge-neutral';
+    const card = el('div', 'feature-card');
+    const header = el('div', 'feature-header');
+    header.append(
+      el('span', 'feature-name', label),
+      el('span', `feature-badge ${badgeClass}`, badgeClass.replace('badge-', '').toUpperCase())
+    );
+    card.append(
+      header,
+      el('div', 'feature-value', fc.val),
+      el('div', 'feature-sub', fc.note)
+    );
+    fg.appendChild(card);
   });
 
   // Breakdown bars — API returns breakdown.url_score / domain_score / content_score / behavioral_score
   const bd = result.breakdown || {};
   const categories = [
-    { label: 'URL Structure',      score: bd.url_score ?? 0,         max: 40 },
-    { label: 'Domain Intel',       score: bd.domain_score ?? 0,      max: 35 },
-    { label: 'Content Analysis',   score: bd.content_score ?? 0,     max: 15 },
-    { label: 'Behavioral Signals', score: bd.behavioral_score ?? 0,  max: 10 },
+    { label: 'URL Structure',      score: Number(bd.url_score ?? 0),         max: 40 },
+    { label: 'Domain Intel',       score: Number(bd.domain_score ?? 0),      max: 35 },
+    { label: 'Content Analysis',   score: Number(bd.content_score ?? 0),     max: 15 },
+    { label: 'Behavioral Signals', score: Number(bd.behavioral_score ?? 0),  max: 10 },
   ];
 
   const br = document.getElementById('breakdownRows');
-  br.innerHTML = '';
+  br.replaceChildren();
   categories.forEach(c => {
-    const pct = Math.min((c.score / c.max) * 100, 100);
+    const pct = Math.max(0, Math.min((c.score / c.max) * 100, 100));
     const color = pct > 70 ? 'var(--danger)' : pct > 40 ? 'var(--warn)' : 'var(--safe)';
-    br.innerHTML += `
-      <div class="breakdown-row">
-        <div class="breakdown-label">${c.label}</div>
-        <div class="breakdown-bar-track">
-          <div class="breakdown-bar-fill" style="width:0%;background:${color}" data-target="${pct}"></div>
-        </div>
-        <div class="breakdown-score" style="color:${color}">${c.score}/${c.max}</div>
-      </div>`;
+
+    const row = el('div', 'breakdown-row');
+    const track = el('div', 'breakdown-bar-track');
+    const fill = el('div', 'breakdown-bar-fill');
+    fill.style.width = '0%';
+    fill.style.background = color;
+    fill.dataset.target = String(pct);
+    track.appendChild(fill);
+
+    const scoreEl = el('div', 'breakdown-score', `${c.score}/${c.max}`);
+    scoreEl.style.color = color;
+
+    row.append(el('div', 'breakdown-label', c.label), track, scoreEl);
+    br.appendChild(row);
   });
   setTimeout(() => {
-    document.querySelectorAll('.breakdown-bar-fill').forEach(el => {
-      el.style.width = el.dataset.target + '%';
+    document.querySelectorAll('.breakdown-bar-fill').forEach(node => {
+      node.style.width = node.dataset.target + '%';
     });
   }, 200);
 
   // Flags — API returns [{severity, title, description, feature}]
   const fl = document.getElementById('flagList');
-  fl.innerHTML = '';
+  fl.replaceChildren();
+  const validSeverities = new Set(['red', 'yellow', 'green']);
   (result.flags || []).forEach(flag => {
-    const icon = flag.severity === 'red' ? '🚨' : flag.severity === 'yellow' ? '⚠️' : '✅';
-    fl.innerHTML += `
-      <div class="flag-item ${flag.severity}">
-        <div class="flag-icon">${icon}</div>
-        <div class="flag-text">
-          <strong>${flag.title}</strong>
-          <p>${flag.description}</p>
-        </div>
-      </div>`;
+    const sev = validSeverities.has(flag.severity) ? flag.severity : 'yellow';
+    const icon = sev === 'red' ? '🚨' : sev === 'yellow' ? '⚠️' : '✅';
+    const item = el('div', `flag-item ${sev}`);
+    const textWrap = el('div', 'flag-text');
+    textWrap.append(
+      el('strong', null, flag.title || ''),
+      el('p', null, flag.description || '')
+    );
+    item.append(el('div', 'flag-icon', icon), textWrap);
+    fl.appendChild(item);
   });
 
   // SHAP values — show top 6 if present
@@ -934,25 +978,35 @@ function renderResults(result) {
   const shapEntries = Object.entries(shap).slice(0, 6);
   if (shapEntries.length > 0) {
     document.getElementById('shapSection').style.display = 'block';
-    const maxAbs = Math.max(...shapEntries.map(([, v]) => Math.abs(v)));
+    const maxAbs = Math.max(...shapEntries.map(([, v]) => Math.abs(Number(v) || 0)));
     const shapRows = document.getElementById('shapRows');
-    shapRows.innerHTML = '';
-    shapEntries.forEach(([feat, val]) => {
+    shapRows.replaceChildren();
+    shapEntries.forEach(([feat, rawVal]) => {
+      const val = Number(rawVal) || 0;
       const pct = maxAbs > 0 ? (Math.abs(val) / maxAbs) * 100 : 0;
       const color = val > 0 ? 'var(--danger)' : 'var(--safe)';
-      const label = feat.replace(/_/g, ' ');
-      shapRows.innerHTML += `
-        <div class="breakdown-row">
-          <div class="breakdown-label" style="font-size:0.72rem">${label}</div>
-          <div class="breakdown-bar-track">
-            <div class="breakdown-bar-fill" style="width:0%;background:${color}" data-target="${pct}"></div>
-          </div>
-          <div class="breakdown-score" style="color:${color};font-size:0.72rem">${val > 0 ? '+' : ''}${val.toFixed(3)}</div>
-        </div>`;
+
+      const row = el('div', 'breakdown-row');
+      const lbl = el('div', 'breakdown-label', String(feat).replace(/_/g, ' '));
+      lbl.style.fontSize = '0.72rem';
+
+      const track = el('div', 'breakdown-bar-track');
+      const fill = el('div', 'breakdown-bar-fill');
+      fill.style.width = '0%';
+      fill.style.background = color;
+      fill.dataset.target = String(pct);
+      track.appendChild(fill);
+
+      const scoreEl = el('div', 'breakdown-score', `${val > 0 ? '+' : ''}${val.toFixed(3)}`);
+      scoreEl.style.color = color;
+      scoreEl.style.fontSize = '0.72rem';
+
+      row.append(lbl, track, scoreEl);
+      shapRows.appendChild(row);
     });
     setTimeout(() => {
-      document.querySelectorAll('#shapRows .breakdown-bar-fill').forEach(el => {
-        el.style.width = el.dataset.target + '%';
+      document.querySelectorAll('#shapRows .breakdown-bar-fill').forEach(node => {
+        node.style.width = node.dataset.target + '%';
       });
     }, 300);
   }
